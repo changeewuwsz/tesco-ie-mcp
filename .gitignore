@@ -1,0 +1,14 @@
+# logs written next to the scripts
+*-log.txt
+*-done.txt
+
+# personal settings and sign-in (normally in ~/.config/tesco-mcp, never commit them)
+config.json
+auth.json
+session.json
+browser-profile/
+connector-path.txt
+
+__pycache__/
+*.pyc
+.venv/

@@ -1,0 +1,627 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "mcp>=1.26.0,<2",
+#   "uvicorn>=0.34.0",
+#   "starlette>=0.46.0",
+#   "requests>=2.31",
+#   "tzdata",
+# ]
+# ///
+"""Tesco Ireland MCP: search tesco.ie, read and change the real trolley,
+favourites and past orders. Uses the logged-in tesco.ie session in Chrome:
+the access token is handed over through /bridge (see tesco_status)."""
+import os, re, json, time, base64, pathlib, threading, requests
+from urllib.parse import quote
+import uvicorn
+from typing import Any
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse
+
+PORT = int(os.environ.get("PORT", "8789"))
+HERE = pathlib.Path(__file__).parent
+CONF = pathlib.Path(os.environ.get("USERPROFILE", str(pathlib.Path.home()))) / ".config" / "tesco-mcp"
+
+def _setting(name):
+    """Read a setting from the environment, else from ~/.config/tesco-mcp/config.json."""
+    v = os.environ.get(name)
+    if v: return v
+    try: return json.loads((CONF / "config.json").read_text(encoding="utf-8")).get(name)
+    except Exception: return None
+
+# Public base URL of this server when it is exposed as a remote connector, including any secret
+# path prefix (e.g. https://my-host.example/some-secret). Card images are proxied through it.
+# Leave unset for local use; images then load straight from Tesco's CDN.
+PUBLIC_BASE = (_setting("TESCO_PUBLIC_URL") or "").rstrip("/")
+PUBLIC_ORIGIN = re.match(r"https?://[^/]+", PUBLIC_BASE).group(0) if PUBLIC_BASE else None
+AUTH_FILE = CONF / "auth.json"
+LOG = HERE / "server-log.txt"
+XAPI = "https://xapi.tesco.com/"
+APIKEY = "TvOSZJHlEk0pjniDGQFAc9Q59WGAR4dA"  # Tesco's public web key, same for every visitor
+SITE = "https://www.tesco.ie"
+
+mcp = FastMCP(
+    "Tesco", stateless_http=True, host="127.0.0.1", port=PORT,
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
+def log(m):
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(time.strftime("[%m-%d %H:%M:%S] ") + str(m)[:2000] + "\n")
+    except Exception:
+        pass
+
+# ─── auth ────────────────────────────────────────────────────────────────────
+
+def _load_auth():
+    try:
+        return json.loads(AUTH_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+def _exp(tok):
+    try:
+        p = tok.split(" ")[-1].split(".")[1]
+        p += "=" * (-len(p) % 4)
+        return int(json.loads(base64.urlsafe_b64decode(p))["exp"])
+    except Exception:
+        return 0
+
+LOCAL = f"http://127.0.0.1:{PORT}"
+# Step 1 (javascript_tool on the tesco.ie tab): arm a one-shot click handler. A popup needs a real
+# click, and tesco.ie's CSP blocks fetch/iframes to other hosts, so the token goes through a popup
+# of this server's local /bridge page via postMessage. It never passes through the chat.
+REFRESH_ARM_JS = (
+    "window.__br=null;const B='" + LOCAL + "';const h=()=>{document.removeEventListener('click',h,true);"
+    "const w=window.open(B+'/bridge','tescobridge','popup,width=320,height=200');"
+    "if(!w){window.__br={ok:false,error:'popup blocked'};return}"
+    "const m={token:Orchestrator.discoverMap['mfe-orchestrator'].authorization,"
+    "uuid:decodeURIComponent((document.cookie.match(/(?:^|; )UUID=([^;]+)/)||[])[1]||'')};"
+    "const t=setInterval(()=>{try{w.postMessage(m,B)}catch(e){}},700);"
+    "addEventListener('message',e=>{if(e.origin===B){clearInterval(t);try{w.close()}catch(_){}window.__br=e.data}});"
+    "setTimeout(()=>{clearInterval(t);try{w.close()}catch(_){}if(!window.__br)window.__br={ok:false,error:'timeout'}},25000)};"
+    "document.addEventListener('click',h,true);'armed'"
+)
+REFRESH_POLL_JS = "for(let i=0;i<30&&!window.__br;i++)await new Promise(r=>setTimeout(r,1000));window.__br"
+REFRESH_JS = {"1_arm": REFRESH_ARM_JS, "2_click": "用 computer left_click 点一下页面上的空白处（比如 Basket 标题旁边）", "3_poll": REFRESH_POLL_JS}
+REFRESH_HELP = (
+    "Tesco 的登录凭证过期或还没给（每张大约只管一小时）。续的方法：用 Claude in Chrome "
+    "（运行服务器那台电脑上的 Chrome，已登录 tesco.ie）打开 https://www.tesco.ie/shop/en-IE/trolley ，"
+    "然后按 refresh_js 的三步做：1 用 javascript_tool 运行 1_arm；2 在页面空白处真点一下（弹窗需要真实点击）；"
+    "3 用 javascript_tool 运行 3_poll，返回 ok:true 就好了，再重试刚才的操作。凭证不会经过对话。"
+    "如果页面显示没登录，就得用户本人在那台电脑上重新登录 tesco.ie。"
+)
+
+class AuthNeeded(Exception):
+    pass
+
+# ─── self-renewal: session cookies from login.cmd + Tesco's refresh-token URL (no browser) ──
+SESSION_FILE = CONF / "session.json"
+REFRESH_URL = (SITE + "/account/auth/en-IE/refresh-token?soft-refresh=false&from="
+               + quote(SITE + "/shop/en-IE/landing/groceries", safe=""))
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+LOGIN_HELP = ("Tesco 的长期登录（约 30 天）没了或者还没建立，服务器没法自己续 token。需要用户本人在运行服务器的电脑上双击 "
+              "项目文件夹里的 login.cmd，在弹出的窗口里登录 tesco.ie（勾 Keep me signed in），"
+              "窗口会自己关掉。这一步 Claude 做不了（要输密码）。")
+_refresh_lock = threading.Lock()
+
+def _http_refresh():
+    """Rotate the access token with the saved session cookies. Returns the new auth dict or raises."""
+    data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+    s = requests.Session()
+    for c in data.get("cookies", []):
+        s.cookies.set(c["name"], c["value"], domain=c.get("domain") or "www.tesco.ie", path=c.get("path") or "/")
+    r = s.get(REFRESH_URL, headers={"User-Agent": UA, "Accept": "text/html", "Accept-Language": "en-IE"},
+              allow_redirects=False, timeout=25)
+    tok = uuid = None
+    for c in s.cookies:
+        if c.name == "OAuth.AccessToken" and "tesco.ie" in (c.domain or "") and _exp(c.value) > (_exp(tok) if tok else 0):
+            tok = c.value
+        if c.name == "UUID" and "tesco.ie" in (c.domain or ""):
+            uuid = c.value
+    loc = r.headers.get("location", "")
+    log(f"http refresh -> HTTP {r.status_code} -> {loc[:60]} new token until "
+        + (time.strftime("%H:%M", time.localtime(_exp(tok))) if tok else "none"))
+    if r.status_code in (403, 429):
+        raise RuntimeError(f"Tesco 拦下了自动续期（HTTP {r.status_code}）。")
+    if not tok or _exp(tok) < time.time() + 120 or "/account/login" in loc:
+        raise AuthNeeded(LOGIN_HELP)
+    keep = [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path} for c in s.cookies
+            if "tesco.ie" in (c.domain or "")]
+    SESSION_FILE.write_text(json.dumps({"cookies": keep, "loggedInAt": data.get("loggedInAt"),
+                                        "refreshedAt": int(time.time())}), encoding="utf-8")
+    a = {"token": tok, "uuid": requests.utils.unquote(uuid or _load_auth().get("uuid", "")),
+         "saved": int(time.time()), "via": "http-refresh"}
+    AUTH_FILE.write_text(json.dumps(a), encoding="utf-8")
+    return a
+
+def _auth(margin=300):
+    a = _load_auth()
+    if a.get("token") and _exp(a["token"]) > time.time() + margin:
+        return a
+    if SESSION_FILE.exists():
+        with _refresh_lock:
+            a = _load_auth()
+            if a.get("token") and _exp(a["token"]) > time.time() + margin:
+                return a
+            return _http_refresh()
+    raise AuthNeeded(json.dumps({"help": LOGIN_HELP, "fallback": REFRESH_HELP, "refresh_js": REFRESH_JS},
+                                ensure_ascii=False))
+
+def _keepalive():
+    while True:
+        time.sleep(600)
+        try:
+            if SESSION_FILE.exists():
+                _auth(margin=900)
+        except Exception as e:
+            log(f"keepalive: {str(e)[:150]}")
+
+def gql(ops, mfe="mfe-trolley"):
+    """ops: list of (operationName, query, variables). Returns list of data dicts."""
+    a = _auth()
+    tok = a["token"] if a["token"].startswith("Bearer ") else "Bearer " + a["token"]
+    body = [{"operationName": n, "variables": v, "extensions": {"mfeName": mfe}, "query": q} for n, q, v in ops]
+    h = {"Content-Type": "application/json", "Accept": "application/json", "x-apikey": APIKEY,
+         "authorization": tok, "customer-uuid": a.get("uuid", ""), "language": "en-IE", "region": "IE",
+         "Origin": SITE, "Referer": SITE + "/shop/en-IE/",
+         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"}
+    r = requests.post(XAPI, headers=h, json=body, timeout=30)
+    log(f"xapi {','.join(o[0] for o in ops)} -> HTTP {r.status_code}")
+    if r.status_code in (401, 403):
+        if "<html" in r.text[:500].lower():
+            raise RuntimeError(f"Tesco 拦下了请求（HTTP {r.status_code}，像是反爬虫页面）。")
+        raise AuthNeeded(json.dumps({"help": REFRESH_HELP, "refresh_js": REFRESH_JS}, ensure_ascii=False))
+    r.raise_for_status()
+    out = []
+    for item in r.json():
+        if item.get("errors"):
+            msgs = "; ".join(e.get("message", "") for e in item["errors"])[:500]
+            log("gql errors: " + msgs)
+            if any("auth" in (e.get("message", "").lower()) for e in item["errors"]):
+                raise AuthNeeded(json.dumps({"help": REFRESH_HELP, "refresh_js": REFRESH_JS}, ensure_ascii=False))
+            if not item.get("data"):
+                raise RuntimeError("Tesco 返回错误：" + msgs)
+        out.append(item.get("data") or {})
+    return out
+
+# ─── shared product shape ───────────────────────────────────────────────────
+
+PRODUCT = """id tpnb title brandName defaultImageUrl status isInFavourites
+  sellers(type: TOP, limit: 1, offset: 0) { results { isForSale status
+    price { actual unitPrice unitOfMeasure }
+    promotions { description endDate attributes price { afterDiscount } } } }"""
+
+def _img(u, size=300):
+    if not u: return None
+    return u.split("?")[0] + f"?h={size}&w={size}"
+
+def _product(p):
+    s = ((p.get("sellers") or {}).get("results") or [{}])[0] or {}
+    price = s.get("price") or {}
+    promos = []
+    for x in (s.get("promotions") or []):
+        text = x.get("description") or ""
+        m = re.match(r"\s*€\s?(\d+(?:\.\d{1,2})?)(?![\d.])(?!\s*(?:each|for))", text)
+        promos.append({"text": text, "until": (x.get("endDate") or "")[:10],
+                       "clubcard": "CLUBCARD_PRICING" in (x.get("attributes") or []),
+                       # single-item price read from the offer text (e.g. "€2.25 Save 25% Clubcard Price");
+                       # None for multi-buys like "Any 3 for €8". Tesco's own afterDiscount field
+                       # carries the regular price, so it is not used.
+                       "offerPrice": float(m.group(1)) if m and "meal deal" not in text.lower() else None})
+    return {"id": p.get("id"), "title": p.get("title"), "brand": p.get("brandName"),
+            "price": price.get("actual"),
+            "unitPrice": f"€{price.get('unitPrice')}/{price.get('unitOfMeasure')}" if price.get("unitPrice") else None,
+            "offers": promos, "forSale": s.get("isForSale", p.get("status") == "AvailableForSale"),
+            "favourite": p.get("isInFavourites"), "image": _img(p.get("defaultImageUrl")),
+            "url": f"{SITE}/shop/en-IE/products/{p.get('id')}"}
+
+# ─── tools ───────────────────────────────────────────────────────────────────
+
+@mcp.tool()
+def tesco_status() -> dict[str, Any]:
+    """Check whether the Tesco Ireland sign-in is usable and until when. Call this first in a
+    session; if it says the token is missing or expired, follow the refresh instructions it gives."""
+    try:
+        a = _auth()
+    except AuthNeeded as e:
+        return {"ok": False, "help": str(e)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:300]}
+    sess = {}
+    try:
+        sess = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    li = sess.get("loggedInAt")
+    return {"ok": True, "tokenExpires": time.strftime("%H:%M", time.localtime(_exp(a["token"]))),
+            "autoRenew": bool(sess), "loggedInOn": time.strftime("%Y-%m-%d", time.localtime(li)) if li else None,
+            "note": "服务器会自己续 token；长期登录大约 30 天，到期要用户在运行服务器的电脑上重新跑 login.cmd。"}
+
+SEARCH_Q = "query Search($query: String!, $page: Int = 1, $count: Int) { search(query: $query, page: $page, count: $count) { results { node { ... on ProductType { " + PRODUCT + " } } } } }"
+
+@mcp.tool()
+def search_products(queries: list[str], count: int = 8) -> dict[str, Any]:
+    """Search Tesco Ireland (tesco.ie) products. Pass several queries at once (e.g. ["milk",
+    "bread"]) — they go in one request. Returns id, title, price, unit price, Clubcard
+    and other offers, image and link per product. Use the id with update_basket."""
+    queries = [q for q in queries if q.strip()][:12]
+    data = gql([("Search", SEARCH_Q, {"query": q, "page": 1, "count": max(1, min(count, 24))}) for q in queries],
+               mfe="mfe-plp")
+    res = {}
+    for q, d in zip(queries, data):
+        nodes = (((d.get("search") or {}).get("results")) or [])
+        res[q] = [_product(n["node"]) for n in nodes if n.get("node") and n["node"].get("id")]
+    return {"results": res}
+
+BASKET_Q = ("query GetBasket { basket { id isInAmend amendOrderId guidePrice totalPrice savings "
+            "slot { start end status charge } items { id quantity cost product { ... on ProductType { " + PRODUCT + " } } } } }")
+TOTALS_Q = "query GetBasket { basket { id isInAmend guidePrice totalPrice savings items { id quantity cost product { id title } } } }"
+
+def _slot(slot):
+    return {"start": slot.get("start"), "end": slot.get("end"), "status": slot.get("status"),
+            "charge": slot.get("charge")} if slot else None
+
+def _totals(b):
+    guide = b.get("guidePrice")
+    if guide is None:
+        guide = round(sum((i.get("cost") or 0) for i in (b.get("items") or [])), 2)
+    return {"guidePrice": guide, "totalWithCharges": b.get("totalPrice"), "savings": b.get("savings"),
+            "minimumBasketShortfall": round(max(0, 45 - (guide or 0)), 2)}
+
+def _basket():
+    b = gql([("GetBasket", BASKET_Q, {})])[0].get("basket") or {}
+    items = []
+    for it in b.get("items") or []:
+        p = _product(it.get("product") or {})
+        p.update({"quantity": it.get("quantity"), "lineTotal": it.get("cost")})
+        items.append(p)
+    return {"orderId": b.get("id"), "amendingOrder": b.get("isInAmend"), "items": items,
+            "itemCount": sum(int(i["quantity"] or 0) for i in items), "lines": len(items),
+            **_totals(b), "slot": _slot(b.get("slot") or {}), "url": SITE + "/shop/en-IE/trolley"}
+
+@mcp.tool()
+def get_basket() -> dict[str, Any]:
+    """Read the user's real Tesco Ireland trolley: every line with quantity, line total (after
+    offers), offers, image; Tesco's guide price, total with charges, savings; how far below the
+    €45 minimum it is; booked slot."""
+    return _basket()
+
+UPDATE_Q = "mutation UpdateBasket($items: [BasketLineItemInputType], $orderId: ID) { basket(items: $items, orderId: $orderId) { id updates { items { id successful } } } }"
+
+@mcp.tool()
+def update_basket(items: list[dict]) -> dict[str, Any]:
+    """Set quantities in the user's real Tesco Ireland trolley. items: [{"id": "<product id>",
+    "quantity": n}] — the new total quantity for that product, 0 removes it. Several at once.
+    Returns only the changed lines plus the new totals (call get_basket for the whole trolley).
+    This changes their real trolley (it never places an order). If the trolley is currently an
+    order being amended it refuses, because changes would go straight into that order."""
+    b = gql([("GetBasket", "query GetBasket { basket { id isInAmend } }", {})])[0].get("basket") or {}
+    if b.get("isInAmend"):
+        return {"ok": False, "error": "篮子现在是一单正在修改的订单，改动会直接改那单。先跟用户确认。"}
+    lines = [{"adjustment": False, "id": str(i["id"]), "newValue": int(i.get("quantity", 1)), "newUnitChoice": "pcs"}
+             for i in items]
+    d = gql([("UpdateBasket", UPDATE_Q, {"orderId": b.get("id"), "items": lines})])[0]
+    ups = (((d.get("basket") or {}).get("updates") or {}).get("items")) or []
+    nb = gql([("GetBasket", TOTALS_Q, {})])[0].get("basket") or {}
+    by_id = {str(it.get("product", {}).get("id")): it for it in nb.get("items") or []}
+    changed = []
+    for l in lines:
+        it = by_id.get(l["id"])
+        changed.append({"id": l["id"], "title": (it or {}).get("product", {}).get("title"),
+                        "quantity": (it or {}).get("quantity", 0), "lineTotal": (it or {}).get("cost", 0)})
+    return {"ok": all(u.get("successful") for u in ups) if ups else True, "changed": changed,
+            "lines": len(nb.get("items") or []),
+            "itemCount": sum(int(it.get("quantity") or 0) for it in nb.get("items") or []), **_totals(nb)}
+
+FAV_Q = ("query GetFavourites($page: Int, $count: Int) { favourites(page: $page, count: $count) { "
+         "info { total page count } products { " + PRODUCT + " } } }")
+
+def _all_favourites():
+    out, page = [], 1
+    while page <= 10:
+        d = gql([("GetFavourites", FAV_Q, {"page": page, "count": 100})], mfe="mfe-favourites")[0]
+        f = d.get("favourites") or {}
+        prods = f.get("products") or []
+        out += [_product(p) for p in prods]
+        total = (f.get("info") or {}).get("total") or 0
+        if not prods or len(out) >= total:
+            break
+        page += 1
+    return out
+
+@mcp.tool()
+def get_favourites(full: bool = False) -> dict[str, Any]:
+    """All of the user's Tesco favourites (every page) — the 'old favourites' to mix with new
+    things when building a basket. Compact by default (id, title, price, Clubcard/offer text,
+    whether for sale); full=true adds unit price, images and links."""
+    prods = _all_favourites()
+    if not full:
+        prods = [{"id": p["id"], "title": p["title"], "price": p["price"], "forSale": p["forSale"],
+                  "offer": (next((o for o in p["offers"] if o["clubcard"]), None) or (p["offers"] or [None])[0] or {}).get("text"),
+                  "offerPrice": (next((o for o in p["offers"] if o["clubcard"]), None) or (p["offers"] or [None])[0] or {}).get("offerPrice")}
+                 for p in prods]
+    return {"count": len(prods), "products": prods}
+
+ORDERS_Q = ("query GetAllOrders { orders { id orderNo status guidePrice totalPrice "
+            "slot { start end charge status } items { quantity cost product { id title brandName } } } }")
+
+def _orders():
+    return gql([("GetAllOrders", ORDERS_Q, {})], mfe="mfe-orders")[0].get("orders") or []
+
+@mcp.tool()
+def get_orders() -> dict[str, Any]:
+    """The user's Tesco Ireland orders (past and upcoming): the real order number (as in Tesco's
+    emails, e.g. 1234-5678-901), status, delivery slot, item count, guide price and total paid
+    including charges. Use get_order_items for what was in an order."""
+    out = []
+    for o in _orders():
+        it = o.get("items") or []
+        out.append({"orderNo": o.get("orderNo"), "status": o.get("status"), "slot": o.get("slot"),
+                    "lines": len(it), "itemCount": sum(int(x.get("quantity") or 0) for x in it),
+                    "guidePrice": o.get("guidePrice"), "totalWithCharges": o.get("totalPrice")})
+    return {"orders": out}
+
+@mcp.tool()
+def get_order_items(order_nos: list[str]) -> dict[str, Any]:
+    """What was in one or more Tesco orders: per line the product id, title, brand, quantity and
+    line cost. order_nos are the real order numbers from get_orders (e.g. "1234-5678-901")."""
+    want = {str(n).strip() for n in order_nos}
+    res = {}
+    for o in _orders():
+        if o.get("orderNo") in want:
+            res[o["orderNo"]] = {"status": o.get("status"), "slot": o.get("slot"),
+                                 "items": [{"id": (x.get("product") or {}).get("id"),
+                                            "title": (x.get("product") or {}).get("title"),
+                                            "brand": (x.get("product") or {}).get("brandName"),
+                                            "quantity": x.get("quantity"), "cost": x.get("cost")}
+                                           for x in o.get("items") or []]}
+    missing = sorted(want - set(res))
+    return {"orders": res, **({"notFound": missing} if missing else {})}
+
+SLOTS_Q = ("query DeliverySlots($start: String, $end: String) { delivery(start: $start, end: $end) { "
+           "id start end charge status group } }")
+BOOK_Q = ("mutation Fulfilment($slotId: ID, $action: SlotActions) { fulfilment(slotId: $slotId, action: $action) { "
+          "slot { id status start end reservationExpiry } } }")
+
+def _local(iso):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(ZoneInfo("Europe/Dublin"))
+    except Exception:
+        return None
+
+_slot_ids: dict[str, str] = {}
+
+@mcp.tool()
+def get_delivery_slots(start: str = "", days: int = 7) -> dict[str, Any]:
+    """Available Tesco Ireland home-delivery slots, grouped by day (Dublin time), each with its
+    charge and its start ("YYYY-MM-DD HH:MM", Dublin time) to pass to book_delivery_slot. start = YYYY-MM-DD (default today),
+    days = how many days to show (max 21). Also says which slot the trolley currently holds."""
+    from datetime import date, timedelta
+    d0 = date.fromisoformat(start) if start else date.today()
+    d1 = d0 + timedelta(days=max(1, min(int(days), 21)))
+    r, b = gql([("DeliverySlots", SLOTS_Q, {"start": d0.isoformat(), "end": d1.isoformat()}),
+                ("GetBasket", "query GetBasket { basket { slot { start end status charge } } }", {})], mfe="mfe-slots")
+    by_day = {}
+    for sl in r.get("delivery") or []:
+        if sl.get("status") != "Available":
+            continue
+        a, z = _local(sl["start"]), _local(sl["end"])
+        if not a or not z:
+            continue
+        key = a.strftime("%Y-%m-%d %a")
+        short = f"{a:%Y-%m-%d %H:%M}"
+        _slot_ids[short] = sl["id"]
+        by_day.setdefault(key, []).append({"time": f"{a:%H:%M}–{z:%H:%M}", "charge": sl.get("charge"), "slot": short})
+    return {"days": by_day, "current": _slot((b.get("basket") or {}).get("slot") or {}),
+            "note": "约时段会改用户的 Tesco 账号：只在用户明确说要约哪个时段之后再调用 book_delivery_slot。"}
+
+@mcp.tool()
+def book_delivery_slot(slot: str, action: str = "BOOK") -> dict[str, Any]:
+    """Reserve (BOOK) or release (UNBOOK) a Tesco Ireland delivery slot for the trolley. slot is
+    the start shown by get_delivery_slots, "YYYY-MM-DD HH:MM" (Dublin time). Only call this after
+    the user has explicitly chosen the slot. Booking only reserves the slot for a while; it does
+    not place or pay for an order (checkout stays with the user on tesco.ie)."""
+    action = "UNBOOK" if str(action).upper() == "UNBOOK" else "BOOK"
+    slot = str(slot).strip()
+    if slot not in _slot_ids:
+        get_delivery_slots(start=slot[:10], days=1)
+    slot_id = _slot_ids.get(slot)
+    if not slot_id:
+        return {"ok": False, "error": f"找不到 {slot} 这个可用时段（可能已经约满了），先重新查一下 get_delivery_slots。"}
+    d = gql([("Fulfilment", BOOK_Q, {"slotId": slot_id, "action": action})], mfe="mfe-slots")[0]
+    sl = ((d.get("fulfilment") or {}).get("slot")) or {}
+    a, z = _local(sl.get("start") or ""), _local(sl.get("end") or "")
+    exp = _local(sl.get("reservationExpiry") or "")
+    return {"action": action, "status": sl.get("status"),
+            "slot": f"{a:%Y-%m-%d %a %H:%M}–{z:%H:%M}" if a and z else None,
+            "reservedUntil": f"{exp:%Y-%m-%d %H:%M}" if exp else None}
+
+# ─── cards (MCP Apps UI) ─────────────────────────────────────────────────────
+
+VIEW_URI = "ui://tesco/view-v5.html"  # bump when the view or its CSP changes: clients cache by URI
+META_UI = {"ui": {"resourceUri": VIEW_URI}, "ui/resourceUri": VIEW_URI}
+_order = {"id": None}
+
+IMG_HOST = "https://digitalcontent.api.tesco.com/"
+_img_cache: dict[str, tuple] = {}
+
+def _proxied(u):
+    """Card images go through this server (Funnel) instead of the phone fetching Tesco's CDN directly."""
+    if not PUBLIC_BASE or not u or not u.startswith(IMG_HOST): return u
+    return f"{PUBLIC_BASE}/img/" + u[len(IMG_HOST):]
+
+def _card_item(p):
+    off = next((o for o in p["offers"] if o["clubcard"]), None) or (p["offers"][0] if p["offers"] else None)
+    return {"id": p["id"], "title": p["title"], "image": (p["image"] or "").replace("h=300&w=300", "h=120&w=120") or None,
+            "price": p["price"], "unitPrice": p["unitPrice"], "offer": off["text"] if off else None,
+            "offerPrice": off["offerPrice"] if off else None,
+            "clubcard": bool(off and off["clubcard"]), "regular": bool(p.get("favourite")),
+            "forSale": p["forSale"], "url": p["url"]}
+
+def _basket_card(b):
+    items = []
+    for i in b["items"]:
+        c = _card_item(i); c.update({"quantity": i["quantity"], "lineTotal": i["lineTotal"]}); items.append(c)
+    _order["id"] = b["orderId"]
+    return {"kind": "basket", "items": items, "itemCount": b["itemCount"], "total": b["guidePrice"],
+            "shortfall": b["minimumBasketShortfall"], "slot": b["slot"], "amending": b["amendingOrder"],
+            "url": b["url"]}
+
+def _err_card(e):
+    if isinstance(e, AuthNeeded):
+        return {"kind": "error", "message": "Tesco 的长期登录过期了，需要在运行服务器的电脑上双击 login.cmd 重新登录一次。",
+                "detail": str(e)}
+    return {"kind": "error", "message": str(e)[:300]}
+
+@mcp.tool(meta=META_UI)
+def show_basket() -> dict[str, Any]:
+    """Show the user's real Tesco Ireland trolley as an interactive card: photos, offers, quantity
+    − / + buttons and remove (with undo) that change the real trolley, total and distance to the
+    €45 minimum. Use this whenever you hand a basket to the user to review. If it reports the
+    sign-in expired, refresh it (see tesco_status) and call again."""
+    try:
+        return _basket_card(_basket())
+    except Exception as e:
+        return _err_card(e)
+
+@mcp.tool(meta=META_UI)
+def show_products(queries: list[str], count: int = 6) -> dict[str, Any]:
+    """Show Tesco Ireland search results as an interactive card the user can pick from: each
+    product has a photo, price, offer, and an 加入 button / quantity stepper that changes the real
+    trolley. Use it when the user wants to choose between options (e.g. 'swap the toothpaste')."""
+    try:
+        r = search_products(queries, count)["results"]
+        inb = {i["id"]: i["quantity"] for i in _basket()["items"]}
+        groups = [{"query": q, "items": [dict(_card_item(p), quantity=inb.get(p["id"], 0)) for p in ps]}
+                  for q, ps in r.items()]
+        return {"kind": "products", "groups": groups}
+    except Exception as e:
+        return _err_card(e)
+
+@mcp.tool(meta={"ui": {"visibility": ["app"]}})
+def set_quantity(id: str, quantity: int) -> dict[str, Any]:
+    """Set one product's quantity in the real trolley (0 removes). Only the cards call this."""
+    try:
+        oid = _order["id"] or _basket()["orderId"]
+        lines = [{"adjustment": False, "id": str(id), "newValue": max(0, int(quantity)), "newUnitChoice": "pcs"}]
+        d = gql([("UpdateBasket", UPDATE_Q, {"orderId": oid, "items": lines})])[0]
+        ups = (((d.get("basket") or {}).get("updates") or {}).get("items")) or []
+        ok = all(u.get("successful") for u in ups) if ups else True
+        card = _basket_card(_basket())
+        card["ok"] = ok
+        card["changed"] = {"id": str(id), "quantity": max(0, int(quantity))}
+        return card
+    except Exception as e:
+        return _err_card(e)
+
+def _img_data(u):
+    if PUBLIC_BASE and u and u.startswith(f"{PUBLIC_BASE}/img/"):   # proxied card URLs
+        u = IMG_HOST + u[len(f"{PUBLIC_BASE}/img/"):]
+    if not u or not u.startswith(IMG_HOST):
+        log(f"img skipped (not a Tesco image URL): {str(u)[:60]}"); return None
+    if u in _img_cache:
+        body, ct = _img_cache[u]
+    else:
+        try:
+            r = requests.get(u, timeout=15, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/158.0.0.0"})
+        except Exception as e:
+            log(f"img fail {u[-40:]}: {e}"); return None
+        if not r.ok:
+            log(f"img {r.status_code} {u[-40:]}"); return None
+        body, ct = r.content, r.headers.get("content-type", "image/jpeg").split(";")[0]
+        if len(_img_cache) > 1500: _img_cache.clear()
+        _img_cache[u] = (body, ct)
+    return f"data:{ct};base64," + base64.b64encode(body).decode()
+
+@mcp.tool(meta={"ui": {"visibility": ["app"]}})
+def get_images(urls: list[str]) -> dict[str, Any]:
+    """Product photos for the cards, as data: URLs. Only the cards call this."""
+    from concurrent.futures import ThreadPoolExecutor
+    urls = [u for u in urls if isinstance(u, str)][:12]
+    with ThreadPoolExecutor(6) as ex:
+        datas = list(ex.map(_img_data, urls))
+    log(f"get_images {len(urls)} -> {sum(1 for d in datas if d)} ok")
+    return {"images": {u: d for u, d in zip(urls, datas) if d}}
+
+@mcp.resource(VIEW_URI, mime_type="text/html;profile=mcp-app",
+              meta={"ui": {"csp": {"resourceDomains": ["https://unpkg.com", "https://digitalcontent.api.tesco.com"] + ([PUBLIC_ORIGIN] if PUBLIC_ORIGIN else [])}}})
+def view() -> str:
+    return (HERE / "tesco_view.html").read_text(encoding="utf-8")
+
+# ─── bridge: hands the token over from the tesco.ie tab without it passing through chat ──
+
+BRIDGE = """<!doctype html><meta charset=utf-8><title>tesco bridge</title><script>
+addEventListener('message', async e => {
+  if (e.origin !== 'https://www.tesco.ie') return;
+  let res;
+  try { const r = await fetch('auth', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(e.data)});
+        res = await r.json(); } catch (err) { res = {ok:false, error:String(err)}; }
+  e.source.postMessage(res, e.origin);
+});
+</script>"""
+
+@mcp.custom_route("/bridge", methods=["GET"])
+async def bridge(request: Request):
+    if request.headers.get("tailscale-funnel-request"):
+        return HTMLResponse("not here", status_code=404)
+    return HTMLResponse(BRIDGE)
+
+@mcp.custom_route("/img/{path:path}", methods=["GET"])
+async def img(request: Request):
+    from starlette.responses import Response
+    path = request.path_params["path"]
+    log(f"img request {path[-30:]} from {request.headers.get('user-agent', '')[:60]}")
+    if not re.fullmatch(r"v2/media/[\w\-/]+\.(jpe?g|png|webp)", path):
+        return Response(status_code=404)
+    u = IMG_HOST + path + (("?" + request.url.query) if request.url.query else "")
+    if u not in _img_cache:
+        def get():
+            return requests.get(u, timeout=15, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/158.0.0.0"})
+        import anyio
+        try:
+            r = await anyio.to_thread.run_sync(get)
+        except Exception as e:
+            log(f"img fail {path[-40:]}: {e}")
+            return Response(status_code=502)
+        if not r.ok:
+            log(f"img {r.status_code} {path[-40:]}")
+            return Response(status_code=r.status_code)
+        if len(_img_cache) > 1500: _img_cache.clear()
+        _img_cache[u] = (r.content, r.headers.get("content-type", "image/jpeg"))
+    body, ct = _img_cache[u]
+    log(f"img served {path[-24:]} ({len(body)} B)")
+    return Response(body, media_type=ct, headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"})
+
+@mcp.custom_route("/auth", methods=["POST"])
+async def auth(request: Request):
+    if request.headers.get("tailscale-funnel-request") or request.headers.get("origin") != LOCAL:
+        return JSONResponse({"ok": False, "error": "bad origin"}, status_code=403)
+    try:
+        d = await request.json()
+        tok, uuid = str(d.get("token") or ""), str(d.get("uuid") or "")
+    except Exception:
+        return JSONResponse({"ok": False, "error": "bad body"}, status_code=400)
+    e = _exp(tok)
+    if e < time.time() or not uuid:
+        return JSONResponse({"ok": False, "error": "token missing/expired or no uuid (logged out?)"})
+    CONF.mkdir(parents=True, exist_ok=True)
+    AUTH_FILE.write_text(json.dumps({"token": tok, "uuid": uuid, "saved": int(time.time())}), encoding="utf-8")
+    log("auth saved, expires " + time.strftime("%H:%M", time.localtime(e)))
+    test = {}
+    try:
+        b = gql([("GetBasket", "query GetBasket { basket { id items { quantity } } }", {})])[0].get("basket") or {}
+        test = {"basketLines": len(b.get("items") or [])}
+    except Exception as ex:
+        test = {"testError": str(ex)[:300]}
+    return JSONResponse({"ok": True, "expires": time.strftime("%H:%M", time.localtime(e)), **test})
+
+if __name__ == "__main__":
+    log("starting on port %d" % PORT)
+    threading.Thread(target=_keepalive, daemon=True).start()
+    uvicorn.run(mcp.streamable_http_app(), host="127.0.0.1", port=PORT, log_level="warning")
