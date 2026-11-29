@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="color-scheme" content="light dark">
@@ -15,7 +15,7 @@
             --cc-bg: #e8c935; --warn: #f0a070; }
   }
   html, body { margin: 0; padding: 0; background: transparent; }
-  body { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI", sans-serif;
+  body { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Segoe UI", sans-serif;
          color: var(--fg); font-size: 15px; line-height: 1.4; -webkit-font-smoothing: antialiased; }
   .card { background: var(--bg); border-radius: 16px; padding: 20px; }
   .kicker { font-size: 14px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin-bottom: 4px; }
@@ -57,7 +57,7 @@
 </style>
 </head>
 <body>
-<div class="card" id="root"><div class="empty">正在加载…</div></div>
+<div class="card" id="root"><div class="empty">Loading…</div></div>
 <script type="module">
 import { App } from "https://unpkg.com/@modelcontextprotocol/ext-apps@0.4.0/app-with-deps";
 
@@ -102,14 +102,14 @@ async function loadImages() {
 
 function tags(i) {
   const t = [];
-  if (i.regular) t.push(`<span class="tag">常买</span>`);
-  if (!i.forSale) t.push(`<span class="tag">暂时缺货</span>`);
+  if (i.regular) t.push(`<span class="tag">Favourite</span>`);
+  if (!i.forSale) t.push(`<span class="tag">Unavailable</span>`);
   if (i.offer) t.push(`<span class="tag offer ${i.clubcard ? "cc" : ""}" title="${esc(i.offer)}">${esc(i.offer)}</span>`);
   return t.join("");
 }
 
 function stepper(i) {
-  return `<div class="step" data-id="${esc(i.id)}"><button data-d="-1" title="减一">−</button><span>${i.quantity}</span><button data-d="1" title="加一">+</button></div>`;
+  return `<div class="step" data-id="${esc(i.id)}"><button data-d="-1" title="One less">−</button><span>${i.quantity}</span><button data-d="1" title="One more">+</button></div>`;
 }
 
 function basketRow(i) {
@@ -123,28 +123,28 @@ function basketRow(i) {
 function goneRow(id, r) {
   return `<div class="row gone" data-row="${esc(id)}">
     ${pic(r.item)}
-    <div class="t"><div class="t1">${esc(r.item.title)}</div><div class="t2">已从篮子删掉</div></div>
-    <div class="right"><button class="btn ghost" data-undo="${esc(id)}">撤销</button></div></div>`;
+    <div class="t"><div class="t1">${esc(r.item.title)}</div><div class="t2">Removed from trolley</div></div>
+    <div class="right"><button class="btn ghost" data-undo="${esc(id)}">Undo</button></div></div>`;
 }
 
 function renderBasket(d) {
   const slot = d.slot && d.slot.start ? new Date(d.slot.start) : null;
-  const slotTxt = slot ? `送货 ${slot.toLocaleDateString("zh-CN", {month: "numeric", day: "numeric", weekday: "short"})} ${slot.toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit"})}${d.slot.status && d.slot.status !== "Reserved" && d.slot.status !== "Booked" ? "（已过期）" : ""}` : "还没约送货时段";
-  let html = `<div class="head"><div><div class="kicker">Tesco 篮子 · 指导价</div><div class="total">${eur(d.total)}</div></div>
-    <div class="facts"><span>${d.itemCount} 件</span>
-    ${d.shortfall > 0 ? `<span class="warn">离 €45 最低消费还差 ${eur(d.shortfall)}</span>` : ""}
+  const slotTxt = slot ? `Delivery ${slot.toLocaleDateString("en-IE", {weekday: "short", day: "numeric", month: "short", timeZone: "Europe/Dublin"})}, ${slot.toLocaleTimeString("en-IE", {hour: "2-digit", minute: "2-digit", timeZone: "Europe/Dublin"})}${d.slot.status && d.slot.status !== "Reserved" && d.slot.status !== "Booked" ? " (expired)" : ""}` : "No delivery slot booked";
+  let html = `<div class="head"><div><div class="kicker">Tesco trolley · guide price</div><div class="total">${eur(d.total)}</div></div>
+    <div class="facts"><span>${d.itemCount} ${d.itemCount === 1 ? "item" : "items"}</span>
+    ${d.shortfall > 0 ? `<span class="warn">${eur(d.shortfall)} below the €45 minimum</span>` : ""}
     <span>${esc(slotTxt)}</span></div></div>`;
-  if (d.amending) html += `<div class="msg" style="margin-bottom:10px">这是一单正在修改的订单，这里的改动会直接改那单。</div>`;
+  if (d.amending) html += `<div class="msg" style="margin-bottom:10px">This trolley is an order being amended: changes here go straight into that order.</div>`;
   const ids = new Set(d.items.map(i => i.id));
   for (const id of [...removed.keys()]) if (ids.has(id)) removed.delete(id);
   html += `<div class="rows">${d.items.map(basketRow).join("")}${[...removed].map(([id, r]) => goneRow(id, r)).join("")}</div>`;
-  if (!d.items.length && !removed.size) html += `<div class="empty">篮子是空的</div>`;
-  html += `<div class="foot"><button class="btn ghost" data-url="${esc(d.url)}">在 Tesco 网站打开</button></div>`;
+  if (!d.items.length && !removed.size) html += `<div class="empty">Your trolley is empty</div>`;
+  html += `<div class="foot"><button class="btn ghost" data-url="${esc(d.url)}">Open on tesco.ie</button></div>`;
   root.innerHTML = html;
 }
 
 function productRow(i) {
-  const ctl = i.quantity > 0 ? stepper(i) : `<button class="btn" data-add="${esc(i.id)}" ${i.forSale ? "" : "disabled"}>加入</button>`;
+  const ctl = i.quantity > 0 ? stepper(i) : `<button class="btn" data-add="${esc(i.id)}" ${i.forSale ? "" : "disabled"}>Add</button>`;
   return `<div class="row" data-row="${esc(i.id)}">
     ${pic(i)}
     <div class="t"><div class="t1" data-url="${esc(i.url)}">${esc(i.title)}</div>
@@ -154,7 +154,7 @@ function productRow(i) {
 
 function renderProducts(d) {
   root.innerHTML = d.groups.map(g => `<h2>${esc(g.query)}</h2>` +
-    (g.items.length ? `<div class="rows">${g.items.map(productRow).join("")}</div>` : `<div class="empty">没有找到</div>`)).join("");
+    (g.items.length ? `<div class="rows">${g.items.map(productRow).join("")}</div>` : `<div class="empty">No results</div>`)).join("");
 }
 
 function render(d) {
@@ -180,7 +180,7 @@ async function setQty(id, qty, el) {
   } catch (e) {
     if (el) el.classList.remove("busy");
     const row = root.querySelector(`[data-row="${CSS.escape(id)}"] .t2`);
-    if (row) row.insertAdjacentHTML("beforeend", `<span class="tag" style="color:var(--warn)">没改成：${esc(e.message).slice(0, 80)}</span>`);
+    if (row) row.insertAdjacentHTML("beforeend", `<span class="tag" style="color:var(--warn)">Not changed: ${esc(e.message).slice(0, 80)}</span>`);
   }
 }
 

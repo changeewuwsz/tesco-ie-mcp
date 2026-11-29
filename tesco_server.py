@@ -8,17 +8,21 @@
 #   "tzdata",
 # ]
 # ///
-"""Tesco Ireland MCP: search tesco.ie, read and change the real trolley,
-favourites and past orders. Uses the logged-in tesco.ie session in Chrome:
-the access token is handed over through /bridge (see tesco_status)."""
-import os, re, json, time, base64, pathlib, threading, requests
+"""Tesco Ireland MCP: search tesco.ie, read and change the real trolley, favourites, past orders
+and delivery slots, with interactive basket and product cards.
+
+Sign in once with `uv run login.py`; the server then renews its token by itself for about 30 days.
+
+    uv run tesco_server.py            # remote connector (Streamable HTTP on 127.0.0.1:8789/mcp)
+    uv run tesco_server.py --stdio    # local MCP over stdio, for any MCP client
+"""
+import os, re, sys, json, time, base64, pathlib, threading, requests
 from urllib.parse import quote
 import uvicorn
 from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse
 
 PORT = int(os.environ.get("PORT", "8789"))
 HERE = pathlib.Path(__file__).parent
@@ -41,6 +45,7 @@ LOG = HERE / "server-log.txt"
 XAPI = "https://xapi.tesco.com/"
 APIKEY = "TvOSZJHlEk0pjniDGQFAc9Q59WGAR4dA"  # Tesco's public web key, same for every visitor
 SITE = "https://www.tesco.ie"
+MIN_BASKET = 45  # tesco.ie minimum basket for home delivery, in euro
 
 mcp = FastMCP(
     "Tesco", stateless_http=True, host="127.0.0.1", port=PORT,
@@ -70,42 +75,19 @@ def _exp(tok):
     except Exception:
         return 0
 
-LOCAL = f"http://127.0.0.1:{PORT}"
-# Step 1 (javascript_tool on the tesco.ie tab): arm a one-shot click handler. A popup needs a real
-# click, and tesco.ie's CSP blocks fetch/iframes to other hosts, so the token goes through a popup
-# of this server's local /bridge page via postMessage. It never passes through the chat.
-REFRESH_ARM_JS = (
-    "window.__br=null;const B='" + LOCAL + "';const h=()=>{document.removeEventListener('click',h,true);"
-    "const w=window.open(B+'/bridge','tescobridge','popup,width=320,height=200');"
-    "if(!w){window.__br={ok:false,error:'popup blocked'};return}"
-    "const m={token:Orchestrator.discoverMap['mfe-orchestrator'].authorization,"
-    "uuid:decodeURIComponent((document.cookie.match(/(?:^|; )UUID=([^;]+)/)||[])[1]||'')};"
-    "const t=setInterval(()=>{try{w.postMessage(m,B)}catch(e){}},700);"
-    "addEventListener('message',e=>{if(e.origin===B){clearInterval(t);try{w.close()}catch(_){}window.__br=e.data}});"
-    "setTimeout(()=>{clearInterval(t);try{w.close()}catch(_){}if(!window.__br)window.__br={ok:false,error:'timeout'}},25000)};"
-    "document.addEventListener('click',h,true);'armed'"
-)
-REFRESH_POLL_JS = "for(let i=0;i<30&&!window.__br;i++)await new Promise(r=>setTimeout(r,1000));window.__br"
-REFRESH_JS = {"1_arm": REFRESH_ARM_JS, "2_click": "用 computer left_click 点一下页面上的空白处（比如 Basket 标题旁边）", "3_poll": REFRESH_POLL_JS}
-REFRESH_HELP = (
-    "Tesco 的登录凭证过期或还没给（每张大约只管一小时）。续的方法：用 Claude in Chrome "
-    "（运行服务器那台电脑上的 Chrome，已登录 tesco.ie）打开 https://www.tesco.ie/shop/en-IE/trolley ，"
-    "然后按 refresh_js 的三步做：1 用 javascript_tool 运行 1_arm；2 在页面空白处真点一下（弹窗需要真实点击）；"
-    "3 用 javascript_tool 运行 3_poll，返回 ok:true 就好了，再重试刚才的操作。凭证不会经过对话。"
-    "如果页面显示没登录，就得用户本人在那台电脑上重新登录 tesco.ie。"
-)
-
 class AuthNeeded(Exception):
     pass
 
-# ─── self-renewal: session cookies from login.cmd + Tesco's refresh-token URL (no browser) ──
+# ─── self-renewal: session cookies from login.py + Tesco's refresh-token URL (no browser) ──
 SESSION_FILE = CONF / "session.json"
 REFRESH_URL = (SITE + "/account/auth/en-IE/refresh-token?soft-refresh=false&from="
                + quote(SITE + "/shop/en-IE/landing/groceries", safe=""))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
-LOGIN_HELP = ("Tesco 的长期登录（约 30 天）没了或者还没建立，服务器没法自己续 token。需要用户本人在运行服务器的电脑上双击 "
-              "项目文件夹里的 login.cmd，在弹出的窗口里登录 tesco.ie（勾 Keep me signed in），"
-              "窗口会自己关掉。这一步 Claude 做不了（要输密码）。")
+LOGIN_HELP = ("Not signed in to Tesco, or the saved sign-in (about 30 days) has run out, so the server "
+              "can't renew its token. The user has to sign in once more themselves, on the computer running "
+              "this server: run `uv run login.py` in the project folder, sign in to tesco.ie in the window "
+              "that opens (tick 'Keep me signed in'), and the window closes by itself. Claude can't do this "
+              "step (it needs the password).")
 _refresh_lock = threading.Lock()
 
 def _http_refresh():
@@ -126,7 +108,7 @@ def _http_refresh():
     log(f"http refresh -> HTTP {r.status_code} -> {loc[:60]} new token until "
         + (time.strftime("%H:%M", time.localtime(_exp(tok))) if tok else "none"))
     if r.status_code in (403, 429):
-        raise RuntimeError(f"Tesco 拦下了自动续期（HTTP {r.status_code}）。")
+        raise RuntimeError(f"Tesco blocked the automatic token renewal (HTTP {r.status_code}).")
     if not tok or _exp(tok) < time.time() + 120 or "/account/login" in loc:
         raise AuthNeeded(LOGIN_HELP)
     keep = [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path} for c in s.cookies
@@ -138,18 +120,17 @@ def _http_refresh():
     AUTH_FILE.write_text(json.dumps(a), encoding="utf-8")
     return a
 
-def _auth(margin=300):
+def _auth(margin=300, force=False):
     a = _load_auth()
-    if a.get("token") and _exp(a["token"]) > time.time() + margin:
+    if not force and a.get("token") and _exp(a["token"]) > time.time() + margin:
         return a
-    if SESSION_FILE.exists():
-        with _refresh_lock:
-            a = _load_auth()
-            if a.get("token") and _exp(a["token"]) > time.time() + margin:
-                return a
-            return _http_refresh()
-    raise AuthNeeded(json.dumps({"help": LOGIN_HELP, "fallback": REFRESH_HELP, "refresh_js": REFRESH_JS},
-                                ensure_ascii=False))
+    if not SESSION_FILE.exists():
+        raise AuthNeeded(LOGIN_HELP)
+    with _refresh_lock:
+        a = _load_auth()
+        if not force and a.get("token") and _exp(a["token"]) > time.time() + margin:
+            return a
+        return _http_refresh()
 
 def _keepalive():
     while True:
@@ -160,7 +141,7 @@ def _keepalive():
         except Exception as e:
             log(f"keepalive: {str(e)[:150]}")
 
-def gql(ops, mfe="mfe-trolley"):
+def gql(ops, mfe="mfe-trolley", _retry=True):
     """ops: list of (operationName, query, variables). Returns list of data dicts."""
     a = _auth()
     tok = a["token"] if a["token"].startswith("Bearer ") else "Bearer " + a["token"]
@@ -173,8 +154,11 @@ def gql(ops, mfe="mfe-trolley"):
     log(f"xapi {','.join(o[0] for o in ops)} -> HTTP {r.status_code}")
     if r.status_code in (401, 403):
         if "<html" in r.text[:500].lower():
-            raise RuntimeError(f"Tesco 拦下了请求（HTTP {r.status_code}，像是反爬虫页面）。")
-        raise AuthNeeded(json.dumps({"help": REFRESH_HELP, "refresh_js": REFRESH_JS}, ensure_ascii=False))
+            raise RuntimeError(f"Tesco blocked the request (HTTP {r.status_code}, looks like a bot-protection page).")
+        if _retry:   # token rejected early: renew once and try again
+            _auth(force=True)
+            return gql(ops, mfe, _retry=False)
+        raise AuthNeeded(LOGIN_HELP)
     r.raise_for_status()
     out = []
     for item in r.json():
@@ -182,9 +166,12 @@ def gql(ops, mfe="mfe-trolley"):
             msgs = "; ".join(e.get("message", "") for e in item["errors"])[:500]
             log("gql errors: " + msgs)
             if any("auth" in (e.get("message", "").lower()) for e in item["errors"]):
-                raise AuthNeeded(json.dumps({"help": REFRESH_HELP, "refresh_js": REFRESH_JS}, ensure_ascii=False))
+                if _retry:
+                    _auth(force=True)
+                    return gql(ops, mfe, _retry=False)
+                raise AuthNeeded(LOGIN_HELP)
             if not item.get("data"):
-                raise RuntimeError("Tesco 返回错误：" + msgs)
+                raise RuntimeError("Tesco returned an error: " + msgs)
         out.append(item.get("data") or {})
     return out
 
@@ -223,8 +210,8 @@ def _product(p):
 
 @mcp.tool()
 def tesco_status() -> dict[str, Any]:
-    """Check whether the Tesco Ireland sign-in is usable and until when. Call this first in a
-    session; if it says the token is missing or expired, follow the refresh instructions it gives."""
+    """Check whether the Tesco Ireland sign-in is usable and until when. If it isn't, tell the user
+    what the help text says (they have to sign in once themselves)."""
     try:
         a = _auth()
     except AuthNeeded as e:
@@ -239,7 +226,8 @@ def tesco_status() -> dict[str, Any]:
     li = sess.get("loggedInAt")
     return {"ok": True, "tokenExpires": time.strftime("%H:%M", time.localtime(_exp(a["token"]))),
             "autoRenew": bool(sess), "loggedInOn": time.strftime("%Y-%m-%d", time.localtime(li)) if li else None,
-            "note": "服务器会自己续 token；长期登录大约 30 天，到期要用户在运行服务器的电脑上重新跑 login.cmd。"}
+            "note": "The server renews its token by itself. The saved sign-in lasts about 30 days; after that "
+                    "the user runs `uv run login.py` again."}
 
 SEARCH_Q = "query Search($query: String!, $page: Int = 1, $count: Int) { search(query: $query, page: $page, count: $count) { results { node { ... on ProductType { " + PRODUCT + " } } } } }"
 
@@ -270,7 +258,7 @@ def _totals(b):
     if guide is None:
         guide = round(sum((i.get("cost") or 0) for i in (b.get("items") or [])), 2)
     return {"guidePrice": guide, "totalWithCharges": b.get("totalPrice"), "savings": b.get("savings"),
-            "minimumBasketShortfall": round(max(0, 45 - (guide or 0)), 2)}
+            "minimumBasketShortfall": round(max(0, MIN_BASKET - (guide or 0)), 2)}
 
 def _basket():
     b = gql([("GetBasket", BASKET_Q, {})])[0].get("basket") or {}
@@ -301,7 +289,8 @@ def update_basket(items: list[dict]) -> dict[str, Any]:
     order being amended it refuses, because changes would go straight into that order."""
     b = gql([("GetBasket", "query GetBasket { basket { id isInAmend } }", {})])[0].get("basket") or {}
     if b.get("isInAmend"):
-        return {"ok": False, "error": "篮子现在是一单正在修改的订单，改动会直接改那单。先跟用户确认。"}
+        return {"ok": False, "error": "The trolley is an order being amended, so changes would go straight into "
+                                      "that order. Check with the user first."}
     lines = [{"adjustment": False, "id": str(i["id"]), "newValue": int(i.get("quantity", 1)), "newUnitChoice": "pcs"}
              for i in items]
     d = gql([("UpdateBasket", UPDATE_Q, {"orderId": b.get("id"), "items": lines})])[0]
@@ -419,7 +408,8 @@ def get_delivery_slots(start: str = "", days: int = 7) -> dict[str, Any]:
         _slot_ids[short] = sl["id"]
         by_day.setdefault(key, []).append({"time": f"{a:%H:%M}–{z:%H:%M}", "charge": sl.get("charge"), "slot": short})
     return {"days": by_day, "current": _slot((b.get("basket") or {}).get("slot") or {}),
-            "note": "约时段会改用户的 Tesco 账号：只在用户明确说要约哪个时段之后再调用 book_delivery_slot。"}
+            "note": "Booking changes the user's Tesco account: only call book_delivery_slot after the user "
+                    "has said which slot to book."}
 
 @mcp.tool()
 def book_delivery_slot(slot: str, action: str = "BOOK") -> dict[str, Any]:
@@ -433,7 +423,7 @@ def book_delivery_slot(slot: str, action: str = "BOOK") -> dict[str, Any]:
         get_delivery_slots(start=slot[:10], days=1)
     slot_id = _slot_ids.get(slot)
     if not slot_id:
-        return {"ok": False, "error": f"找不到 {slot} 这个可用时段（可能已经约满了），先重新查一下 get_delivery_slots。"}
+        return {"ok": False, "error": f"No available slot starting {slot} (it may have filled up). Check get_delivery_slots again."}
     d = gql([("Fulfilment", BOOK_Q, {"slotId": slot_id, "action": action})], mfe="mfe-slots")[0]
     sl = ((d.get("fulfilment") or {}).get("slot")) or {}
     a, z = _local(sl.get("start") or ""), _local(sl.get("end") or "")
@@ -452,7 +442,7 @@ IMG_HOST = "https://digitalcontent.api.tesco.com/"
 _img_cache: dict[str, tuple] = {}
 
 def _proxied(u):
-    """Card images go through this server (Funnel) instead of the phone fetching Tesco's CDN directly."""
+    """With TESCO_PUBLIC_URL set, card images go through this server instead of Tesco's CDN."""
     if not PUBLIC_BASE or not u or not u.startswith(IMG_HOST): return u
     return f"{PUBLIC_BASE}/img/" + u[len(IMG_HOST):]
 
@@ -475,8 +465,8 @@ def _basket_card(b):
 
 def _err_card(e):
     if isinstance(e, AuthNeeded):
-        return {"kind": "error", "message": "Tesco 的长期登录过期了，需要在运行服务器的电脑上双击 login.cmd 重新登录一次。",
-                "detail": str(e)}
+        return {"kind": "error", "message": "Tesco sign-in has expired. Run `uv run login.py` on the computer "
+                                            "running the server to sign in again."}
     return {"kind": "error", "message": str(e)[:300]}
 
 @mcp.tool(meta=META_UI)
@@ -484,7 +474,7 @@ def show_basket() -> dict[str, Any]:
     """Show the user's real Tesco Ireland trolley as an interactive card: photos, offers, quantity
     − / + buttons and remove (with undo) that change the real trolley, total and distance to the
     €45 minimum. Use this whenever you hand a basket to the user to review. If it reports the
-    sign-in expired, refresh it (see tesco_status) and call again."""
+    sign-in has expired, tell the user (see tesco_status)."""
     try:
         return _basket_card(_basket())
     except Exception as e:
@@ -493,7 +483,7 @@ def show_basket() -> dict[str, Any]:
 @mcp.tool(meta=META_UI)
 def show_products(queries: list[str], count: int = 6) -> dict[str, Any]:
     """Show Tesco Ireland search results as an interactive card the user can pick from: each
-    product has a photo, price, offer, and an 加入 button / quantity stepper that changes the real
+    product has a photo, price, offer, and an Add button / quantity stepper that changes the real
     trolley. Use it when the user wants to choose between options (e.g. 'swap the toothpaste')."""
     try:
         r = search_products(queries, count)["results"]
@@ -554,24 +544,6 @@ def get_images(urls: list[str]) -> dict[str, Any]:
 def view() -> str:
     return (HERE / "tesco_view.html").read_text(encoding="utf-8")
 
-# ─── bridge: hands the token over from the tesco.ie tab without it passing through chat ──
-
-BRIDGE = """<!doctype html><meta charset=utf-8><title>tesco bridge</title><script>
-addEventListener('message', async e => {
-  if (e.origin !== 'https://www.tesco.ie') return;
-  let res;
-  try { const r = await fetch('auth', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(e.data)});
-        res = await r.json(); } catch (err) { res = {ok:false, error:String(err)}; }
-  e.source.postMessage(res, e.origin);
-});
-</script>"""
-
-@mcp.custom_route("/bridge", methods=["GET"])
-async def bridge(request: Request):
-    if request.headers.get("tailscale-funnel-request"):
-        return HTMLResponse("not here", status_code=404)
-    return HTMLResponse(BRIDGE)
-
 @mcp.custom_route("/img/{path:path}", methods=["GET"])
 async def img(request: Request):
     from starlette.responses import Response
@@ -598,30 +570,11 @@ async def img(request: Request):
     log(f"img served {path[-24:]} ({len(body)} B)")
     return Response(body, media_type=ct, headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"})
 
-@mcp.custom_route("/auth", methods=["POST"])
-async def auth(request: Request):
-    if request.headers.get("tailscale-funnel-request") or request.headers.get("origin") != LOCAL:
-        return JSONResponse({"ok": False, "error": "bad origin"}, status_code=403)
-    try:
-        d = await request.json()
-        tok, uuid = str(d.get("token") or ""), str(d.get("uuid") or "")
-    except Exception:
-        return JSONResponse({"ok": False, "error": "bad body"}, status_code=400)
-    e = _exp(tok)
-    if e < time.time() or not uuid:
-        return JSONResponse({"ok": False, "error": "token missing/expired or no uuid (logged out?)"})
-    CONF.mkdir(parents=True, exist_ok=True)
-    AUTH_FILE.write_text(json.dumps({"token": tok, "uuid": uuid, "saved": int(time.time())}), encoding="utf-8")
-    log("auth saved, expires " + time.strftime("%H:%M", time.localtime(e)))
-    test = {}
-    try:
-        b = gql([("GetBasket", "query GetBasket { basket { id items { quantity } } }", {})])[0].get("basket") or {}
-        test = {"basketLines": len(b.get("items") or [])}
-    except Exception as ex:
-        test = {"testError": str(ex)[:300]}
-    return JSONResponse({"ok": True, "expires": time.strftime("%H:%M", time.localtime(e)), **test})
-
 if __name__ == "__main__":
-    log("starting on port %d" % PORT)
     threading.Thread(target=_keepalive, daemon=True).start()
-    uvicorn.run(mcp.streamable_http_app(), host="127.0.0.1", port=PORT, log_level="warning")
+    if "--stdio" in sys.argv[1:]:
+        log("starting (stdio)")
+        mcp.run("stdio")
+    else:
+        log("starting on port %d" % PORT)
+        uvicorn.run(mcp.streamable_http_app(), host="127.0.0.1", port=PORT, log_level="warning")

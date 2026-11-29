@@ -14,6 +14,7 @@ LOG = pathlib.Path(__file__).with_name("login-log.txt")
 KEEP = ("OAuth.", "UUID", "bm_", "_abck", "_pxhd", "ak_bmsc", "akavpau")
 
 def log(m):
+    print(m, flush=True)
     with open(LOG, "a", encoding="utf-8") as f:
         f.write(time.strftime("[%H:%M:%S] ") + m + "\n")
 
@@ -52,7 +53,7 @@ with sync_playwright() as p:
         OUT.write_text(json.dumps({"cookies": cookies, "loggedInAt": int(time.time())}), encoding="utf-8")
         log(f"signed in; saved {len(cookies)} cookies")
         try:
-            page.set_content("<body style='font:20px sans-serif;padding:40px'>Tesco 已登录，可以关掉这个窗口了。</body>")
+            page.set_content("<body style='font:20px sans-serif;padding:40px'>Signed in to Tesco. You can close this window.</body>")
             time.sleep(4)
         except Exception:
             pass
