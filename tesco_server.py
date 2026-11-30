@@ -236,19 +236,37 @@ def tesco_status() -> dict[str, Any]:
 
 SEARCH_Q = "query Search($query: String!, $page: Int = 1, $count: Int) { search(query: $query, page: $page, count: $count) { results { node { ... on ProductType { " + PRODUCT + " } } } } }"
 
+_auth_down_until = [0.0]
+
+def _signed_in():
+    """Whether the Tesco sign-in is usable right now. Tools that don't need it fall back to
+    anonymous calls instead of failing; after a failure, don't retry the renewal for 5 min."""
+    if time.time() < _auth_down_until[0]:
+        return False
+    try:
+        _auth()
+        return True
+    except Exception as e:
+        log(f"no sign-in, using anonymous calls: {str(e)[:120]}")
+        _auth_down_until[0] = time.time() + 300
+        return False
+
+SIGNED_OUT_NOTE = "Not signed in to Tesco: search works, but favourites aren't marked and the trolley can't be changed. The user can sign in again with `uv run login.py`."
+
 @mcp.tool()
 def search_products(queries: list[str], count: int = 8) -> dict[str, Any]:
     """Search Tesco Ireland (tesco.ie) products. Pass several queries at once (e.g. ["milk",
     "bread"]) — they go in one request. Returns id, title, price, unit price, Clubcard
     and other offers, image and link per product. Use the id with update_basket."""
     queries = [q for q in queries if q.strip()][:12]
+    signed = _signed_in()
     data = gql([("Search", SEARCH_Q, {"query": q, "page": 1, "count": max(1, min(count, 24))}) for q in queries],
-               mfe="mfe-plp")
+               mfe="mfe-plp", anon=not signed)
     res = {}
     for q, d in zip(queries, data):
         nodes = (((d.get("search") or {}).get("results")) or [])
         res[q] = [_product(n["node"]) for n in nodes if n.get("node") and n["node"].get("id")]
-    return {"results": res}
+    return {"results": res, **({} if signed else {"note": SIGNED_OUT_NOTE})}
 
 DETAIL_Q = ("query GetProduct($tpnc: String) { product(tpnc: $tpnc) { id title brandName defaultImageUrl "
             "details { features productMarketing packSize { value units } netContents numberOfUses "
@@ -514,7 +532,7 @@ def book_delivery_slot(slot: str, action: str = "BOOK") -> dict[str, Any]:
 
 # ─── cards (MCP Apps UI) ─────────────────────────────────────────────────────
 
-VIEW_URI = "ui://tesco/view-v5.html"  # bump when the view or its CSP changes: clients cache by URI
+VIEW_URI = "ui://tesco/view-v6.html"  # bump when the view or its CSP changes: clients cache by URI
 META_UI = {"ui": {"resourceUri": VIEW_URI}, "ui/resourceUri": VIEW_URI}
 _order = {"id": None}
 
@@ -567,10 +585,11 @@ def show_products(queries: list[str], count: int = 6) -> dict[str, Any]:
     trolley. Use it when the user wants to choose between options (e.g. 'swap the toothpaste')."""
     try:
         r = search_products(queries, count)["results"]
-        inb = {i["id"]: i["quantity"] for i in _basket()["items"]}
+        signed = _signed_in()
+        inb = {i["id"]: i["quantity"] for i in _basket()["items"]} if signed else {}
         groups = [{"query": q, "items": [dict(_card_item(p), quantity=inb.get(p["id"], 0)) for p in ps]}
                   for q, ps in r.items()]
-        return {"kind": "products", "groups": groups}
+        return {"kind": "products", "groups": groups, "signedIn": signed}
     except Exception as e:
         return _err_card(e)
 

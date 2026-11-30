@@ -143,8 +143,9 @@ function renderBasket(d) {
   root.innerHTML = html;
 }
 
-function productRow(i) {
-  const ctl = i.quantity > 0 ? stepper(i) : `<button class="btn" data-add="${esc(i.id)}" ${i.forSale ? "" : "disabled"}>Add</button>`;
+function productRow(i, ro) {
+  const ctl = ro ? `<button class="btn" disabled>Add</button>`
+    : i.quantity > 0 ? stepper(i) : `<button class="btn" data-add="${esc(i.id)}" ${i.forSale ? "" : "disabled"}>Add</button>`;
   return `<div class="row" data-row="${esc(i.id)}">
     ${pic(i)}
     <div class="t"><div class="t1" data-url="${esc(i.url)}">${esc(i.title)}</div>
@@ -153,8 +154,9 @@ function productRow(i) {
 }
 
 function renderProducts(d) {
-  root.innerHTML = d.groups.map(g => `<h2>${esc(g.query)}</h2>` +
-    (g.items.length ? `<div class="rows">${g.items.map(productRow).join("")}</div>` : `<div class="empty">No results</div>`)).join("");
+  const ro = d.signedIn === false;
+  root.innerHTML = (ro ? `<div class="msg" style="margin-bottom:10px">Not signed in to Tesco: you can browse, but not add to the trolley.</div>` : "") + d.groups.map(g => `<h2>${esc(g.query)}</h2>` +
+    (g.items.length ? `<div class="rows">${g.items.map(i => productRow(i, ro)).join("")}</div>` : `<div class="empty">No results</div>`)).join("");
 }
 
 function render(d) {
