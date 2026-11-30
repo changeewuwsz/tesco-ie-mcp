@@ -141,20 +141,25 @@ def _keepalive():
         except Exception as e:
             log(f"keepalive: {str(e)[:150]}")
 
-def gql(ops, mfe="mfe-trolley", _retry=True):
-    """ops: list of (operationName, query, variables). Returns list of data dicts."""
-    a = _auth()
-    tok = a["token"] if a["token"].startswith("Bearer ") else "Bearer " + a["token"]
+def gql(ops, mfe="mfe-trolley", _retry=True, anon=False):
+    """ops: list of (operationName, query, variables). Returns list of data dicts.
+    anon=True sends no sign-in (product details and search work without one)."""
+    a = {} if anon else _auth()
+    tok = (a["token"] if a["token"].startswith("Bearer ") else "Bearer " + a["token"]) if a else None
     body = [{"operationName": n, "variables": v, "extensions": {"mfeName": mfe}, "query": q} for n, q, v in ops]
     h = {"Content-Type": "application/json", "Accept": "application/json", "x-apikey": APIKEY,
-         "authorization": tok, "customer-uuid": a.get("uuid", ""), "language": "en-IE", "region": "IE",
+         "language": "en-IE", "region": "IE",
          "Origin": SITE, "Referer": SITE + "/shop/en-IE/",
          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"}
+    if tok:
+        h.update({"authorization": tok, "customer-uuid": a.get("uuid", "")})
     r = requests.post(XAPI, headers=h, json=body, timeout=30)
     log(f"xapi {','.join(o[0] for o in ops)} -> HTTP {r.status_code}")
     if r.status_code in (401, 403):
         if "<html" in r.text[:500].lower():
             raise RuntimeError(f"Tesco blocked the request (HTTP {r.status_code}, looks like a bot-protection page).")
+        if anon:
+            raise RuntimeError(f"Tesco refused the request (HTTP {r.status_code}).")
         if _retry:   # token rejected early: renew once and try again
             _auth(force=True)
             return gql(ops, mfe, _retry=False)
@@ -165,7 +170,7 @@ def gql(ops, mfe="mfe-trolley", _retry=True):
         if item.get("errors"):
             msgs = "; ".join(e.get("message", "") for e in item["errors"])[:500]
             log("gql errors: " + msgs)
-            if any("auth" in (e.get("message", "").lower()) for e in item["errors"]):
+            if not anon and any("auth" in (e.get("message", "").lower()) for e in item["errors"]):
                 if _retry:
                     _auth(force=True)
                     return gql(ops, mfe, _retry=False)
@@ -311,9 +316,9 @@ def get_product(ids: list[str]) -> dict[str, Any]:
     storage and freezing, ingredients, allergens, nutrition table (per 100g and per serving),
     pack size and servings, origin, warnings. Use it to answer "how do I cook / heat / store
     this", "what's in it", "is it suitable for…" from Tesco's own label instead of searching
-    the web. Up to 10 ids in one request."""
+    the web. Works without the Tesco sign-in. Up to 10 ids in one request."""
     ids = [str(i).strip() for i in ids if str(i).strip()][:10]
-    data = gql([("GetProduct", DETAIL_Q, {"tpnc": i}) for i in ids], mfe="mfe-pdp")
+    data = gql([("GetProduct", DETAIL_Q, {"tpnc": i}) for i in ids], mfe="mfe-pdp", anon=True)
     res = {}
     for i, d in zip(ids, data):
         p = d.get("product")
