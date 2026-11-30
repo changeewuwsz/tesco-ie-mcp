@@ -1,6 +1,6 @@
 # tesco-ie-mcp
 
-An MCP server for **Tesco Ireland (tesco.ie)**. It works with any MCP client and lets it shop with your own Tesco account: search products, read and change your real trolley, go through your favourites and past orders, and check or book delivery slots. In clients that support MCP Apps it can also show your trolley and search results as interactive cards, with photos, offers and − / + buttons.
+An MCP server for **Tesco Ireland (tesco.ie)**. It works with any MCP client and lets it shop with your own Tesco account: search products, read their labels (cooking instructions, ingredients, nutrition), read and change your real trolley, go through your favourites and past orders, and check or book delivery slots. In clients that support MCP Apps it can also show your trolley and search results as interactive cards, with photos, offers and − / + buttons.
 
 > **Unofficial.** This project has no connection to Tesco. It uses the same private web API that tesco.ie uses in your browser. That API can change at any time, and automated access may go against Tesco's terms of use. You use it with your own account and at your own risk.
 
@@ -10,6 +10,7 @@ An MCP server for **Tesco Ireland (tesco.ie)**. It works with any MCP client and
 | --- | --- |
 | `tesco_status` | Checks whether the sign-in works and until when |
 | `search_products` | Searches tesco.ie, several queries in one request; returns prices, unit prices and Clubcard offers |
+| `get_product` | Full label details for one or more products: cooking and heating instructions, storage and freezing, ingredients (allergens in bold), nutrition, pack size, origin, warnings |
 | `get_basket` | Reads your real trolley: lines, Tesco's guide price, savings, how far you are from the €45 minimum, booked slot |
 | `update_basket` | Sets quantities (0 removes) and returns only the changed lines and new totals; refuses while an order is being amended |
 | `get_favourites` | All of your favourites, every page; compact by default |

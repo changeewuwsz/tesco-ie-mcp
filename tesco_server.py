@@ -245,6 +245,81 @@ def search_products(queries: list[str], count: int = 8) -> dict[str, Any]:
         res[q] = [_product(n["node"]) for n in nodes if n.get("node") and n["node"].get("id")]
     return {"results": res}
 
+DETAIL_Q = ("query GetProduct($tpnc: String) { product(tpnc: $tpnc) { id title brandName defaultImageUrl "
+            "details { features productMarketing packSize { value units } netContents numberOfUses "
+            "ingredients allergens { name values } storage freezingInstructions { standardGuidelines } "
+            "preparationAndUsage preparationGuidelines directions warnings safetyWarning recyclingInfo "
+            "originInformation { title value } "
+            "cookingInstructions { oven { chilled { instructions } frozen { instructions } } "
+            "microwave { chilled { instructions } frozen { instructions } } cookingMethods { name instructions time } "
+            "otherInstructions cookingGuidelines cookingPrecautions } "
+            "nutrition { name value1 value2 value3 value4 } } } }")
+
+def _clean(x):
+    """Strip HTML from Tesco's text fields (bold allergens become **x**); drop empties."""
+    if x is None: return None
+    if isinstance(x, list):
+        parts = [_clean(i) for i in x]
+        parts = [i for i in parts if i]
+        return parts or None
+    t = re.sub(r"<(strong|b)>(.*?)</\1>", r"**\2**", str(x))   # Tesco marks allergens in bold
+    t = re.sub(r"<[^>]+>", "", t).replace("\xa0", " ").strip()
+    return t or None
+
+def _detail(p):
+    d = p.get("details") or {}
+    ci = d.get("cookingInstructions") or {}
+    cook = {}
+    for how in ("oven", "microwave"):
+        for state in ("chilled", "frozen"):
+            steps = _clean(((ci.get(how) or {}).get(state) or {}).get("instructions"))
+            if steps: cook[f"{how}_{state}"] = steps
+    for m in ci.get("cookingMethods") or []:
+        steps = _clean(m.get("instructions"))
+        if steps: cook[_clean(m.get("name")) or "other"] = steps
+    for k in ("otherInstructions", "cookingGuidelines", "cookingPrecautions"):
+        v = _clean(ci.get(k))
+        if v: cook[k] = v
+    ingr = d.get("ingredients") or []
+    out = {
+        "id": p.get("id"), "title": p.get("title"), "brand": p.get("brandName"),
+        "url": f"{SITE}/shop/en-IE/products/{p.get('id')}",
+        "highlights": _clean(d.get("features")),
+        "description": _clean(d.get("productMarketing")),
+        "packSize": d.get("netContents") or ", ".join(f"{x.get('value')}{x.get('units')}" for x in d.get("packSize") or []) or None,
+        "servings": _clean(d.get("numberOfUses")),
+        "ingredients": _clean(", ".join(str(i) for i in ingr)) if ingr else None,
+        "allergens": [{"name": a.get("name"), "info": _clean(a.get("values"))} for a in d.get("allergens") or []] or None,
+        "storage": _clean(d.get("storage")),
+        "freezing": _clean((d.get("freezingInstructions") or {}).get("standardGuidelines")),
+        "cooking": cook or None,
+        "preparation": _clean((d.get("preparationAndUsage") or []) + (d.get("preparationGuidelines") or [])
+                              + (d.get("directions") or [] if isinstance(d.get("directions"), list) else [d.get("directions")])),
+        "warnings": _clean([w for x in (d.get("warnings"), d.get("safetyWarning"))
+                            for w in (x if isinstance(x, list) else [x])]),
+        "origin": [f"{_clean(o.get('title'))}: {_clean(o.get('value'))}" for o in d.get("originInformation") or []] or None,
+        "recycling": _clean(d.get("recyclingInfo")),
+        "nutrition": [[_clean(r.get(k)) or "" for k in ("name", "value1", "value2", "value3")]
+                      for r in d.get("nutrition") or []] or None,
+    }
+    return {k: v for k, v in out.items() if v}
+
+@mcp.tool()
+def get_product(ids: list[str]) -> dict[str, Any]:
+    """Full details of one or more Tesco Ireland products by id (from search, basket,
+    favourites or orders): cooking / heating instructions (oven, microwave, chilled, frozen),
+    storage and freezing, ingredients, allergens, nutrition table (per 100g and per serving),
+    pack size and servings, origin, warnings. Use it to answer "how do I cook / heat / store
+    this", "what's in it", "is it suitable for…" from Tesco's own label instead of searching
+    the web. Up to 10 ids in one request."""
+    ids = [str(i).strip() for i in ids if str(i).strip()][:10]
+    data = gql([("GetProduct", DETAIL_Q, {"tpnc": i}) for i in ids], mfe="mfe-pdp")
+    res = {}
+    for i, d in zip(ids, data):
+        p = d.get("product")
+        res[i] = _detail(p) if p else {"error": "product not found"}
+    return {"products": res}
+
 BASKET_Q = ("query GetBasket { basket { id isInAmend amendOrderId guidePrice totalPrice savings "
             "slot { start end status charge } items { id quantity cost product { ... on ProductType { " + PRODUCT + " } } } } }")
 TOTALS_Q = "query GetBasket { basket { id isInAmend guidePrice totalPrice savings items { id quantity cost product { id title } } } }"
