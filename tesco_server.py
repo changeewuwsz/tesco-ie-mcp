@@ -390,6 +390,8 @@ def get_offer_products(offer_id: str) -> dict[str, Any]:
     off = next((o for o in prods[0]["offers"] if o.get("offerId") == str(offer_id)), None) or {}
     for p in prods:
         p["inBasket"] = inb.get(p["id"], 0)
+        # the offer itself is stated once at the top; keep only other offers a product is also in
+        p["offers"] = [o for o in p["offers"] if o.get("offerId") != str(offer_id)]
     return {"offerId": offer_id, "offer": off.get("text"), "needs": off.get("needs"),
             "from": off.get("from"), "until": off.get("until"), "total": total, "products": prods,
             **({} if signed else {"note": SIGNED_OUT_NOTE})}
