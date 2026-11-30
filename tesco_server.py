@@ -659,17 +659,48 @@ def show_basket() -> dict[str, Any]:
     except Exception as e:
         return _err_card(e)
 
+BYID_Q = "query GetProduct($tpnc: String) { product(tpnc: $tpnc) { " + PRODUCT + " } }"
+
+def _products_by_id(ids, basket_items):
+    """Products by id, in the order given: lines already in the trolley come straight from the trolley
+    data (with their quantity); the rest are looked up by id (works without the sign-in)."""
+    inb = {i["id"]: i for i in basket_items}
+    rest = [i for i in ids if i not in inb]
+    found = {}
+    if rest:
+        for i, d in zip(rest, gql([("GetProduct", BYID_Q, {"tpnc": i}) for i in rest], mfe="mfe-pdp", anon=True)):
+            p = d.get("product")
+            if p and p.get("id"): found[i] = _product(p)
+    out, missing = [], []
+    for i in ids:
+        if i in inb: out.append(dict(_card_item(inb[i]), quantity=inb[i]["quantity"]))
+        elif i in found: out.append(dict(_card_item(found[i]), quantity=0))
+        else: missing.append(i)
+    return out, missing
+
 @mcp.tool(meta=META_UI)
-def show_products(queries: list[str], count: int = 6) -> dict[str, Any]:
-    """Show Tesco Ireland search results as an interactive card the user can pick from: each
-    product has a photo, price, offer, and an Add button / quantity stepper that changes the real
-    trolley. Use it when the user wants to choose between options (e.g. 'swap the toothpaste')."""
+def show_products(queries: list[str] | None = None, count: int = 6, ids: list[str] | None = None) -> dict[str, Any]:
+    """Show Tesco Ireland products as an interactive card the user can pick from: each product has a
+    photo, price, offer, and an Add button / quantity stepper that changes the real trolley. Either
+    search by queries (e.g. 'swap the toothpaste'), or pass exact product ids (from the basket, search,
+    favourites, orders or an offer) to show just those products, in that order — use ids whenever you
+    already know which products you mean, e.g. a few lines of the trolley, so a name search can't
+    pick the wrong one. Both can be given in one call."""
     try:
-        r = search_products(queries, count)["results"]
+        queries = [q for q in (queries or []) if q.strip()]
+        ids = list(dict.fromkeys(str(i).strip() for i in (ids or []) if str(i).strip()))[:24]
         signed = _signed_in()
-        inb = {i["id"]: i["quantity"] for i in _basket()["items"]} if signed else {}
-        groups = [{"query": q, "items": [dict(_card_item(p), quantity=inb.get(p["id"], 0)) for p in ps]}
-                  for q, ps in r.items()]
+        basket_items = _basket()["items"] if signed else []
+        groups = []
+        if ids:
+            items, missing = _products_by_id(ids, basket_items)
+            groups.append({"query": "Selected products", "items": items})
+            if missing: groups.append({"query": "Not found: " + ", ".join(missing), "items": []})
+        if queries:
+            inb = {i["id"]: i["quantity"] for i in basket_items}
+            r = search_products(queries, count)["results"]
+            groups += [{"query": q, "items": [dict(_card_item(p), quantity=inb.get(p["id"], 0)) for p in ps]}
+                       for q, ps in r.items()]
         return {"kind": "products", "groups": groups, "signedIn": signed}
     except Exception as e:
         return _err_card(e)

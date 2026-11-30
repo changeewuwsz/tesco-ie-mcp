@@ -17,7 +17,7 @@ An MCP server for **Tesco Ireland (tesco.ie)**. It works with any MCP client and
 | `get_favourites` | All of your favourites, every page; compact by default |
 | `get_orders` / `get_order_items` | Past and upcoming orders with their real order numbers, and what was in each |
 | `get_delivery_slots` / `book_delivery_slot` | Available home-delivery slots in Dublin time; reserves or releases a slot |
-| `show_basket` / `show_products` / `show_offer` | The interactive trolley card, and product-picker cards for search results or one offer |
+| `show_basket` / `show_products` / `show_offer` | The interactive trolley card, and product-picker cards for search results, chosen product ids or one offer |
 
 It never places or pays for an order. Checkout always stays with you on tesco.ie.
 
