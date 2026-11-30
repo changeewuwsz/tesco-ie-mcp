@@ -241,10 +241,15 @@ _auth_down_until = [0.0]
 def _signed_in():
     """Whether the Tesco sign-in is usable right now. Tools that don't need it fall back to
     anonymous calls instead of failing; after a failure, don't retry the renewal for 5 min."""
+    a = _load_auth()
+    if a.get("token") and _exp(a["token"]) > time.time() + 60:   # e.g. just renewed by another call
+        _auth_down_until[0] = 0
+        return True
     if time.time() < _auth_down_until[0]:
         return False
     try:
         _auth()
+        _auth_down_until[0] = 0
         return True
     except Exception as e:
         log(f"no sign-in, using anonymous calls: {str(e)[:120]}")
