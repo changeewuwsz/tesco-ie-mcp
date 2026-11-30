@@ -185,11 +185,22 @@ def gql(ops, mfe="mfe-trolley", _retry=True, anon=False):
 PRODUCT = """id tpnb title brandName defaultImageUrl status isInFavourites
   sellers(type: TOP, limit: 1, offset: 0) { results { isForSale status
     price { actual unitPrice unitOfMeasure }
-    promotions { description endDate attributes price { afterDiscount } } } }"""
+    promotions { id description startDate endDate attributes price { afterDiscount } } } }"""
 
 def _img(u, size=300):
     if not u: return None
     return u.split("?")[0] + f"?h={size}&w={size}"
+
+def _offer_size(text):
+    """How many items a multi-buy offer needs, read from its text: "Any 2 for €6" → 2,
+    "3 for 2" → 3, "Buy 2 get 1 free" → 3. None for single-item offers and meal deals."""
+    t = (text or "").lower()
+    if "meal deal" in t: return None
+    m = re.search(r"buy\s+(\d+)\s+get\s+(\d+)", t)
+    if m: return int(m.group(1)) + int(m.group(2))
+    m = re.search(r"(?:^|\b)(?:any\s+)?(\d+)\s+for\s+(?:€|\d)", t)
+    if m and int(m.group(1)) > 1: return int(m.group(1))
+    return None
 
 def _product(p):
     s = ((p.get("sellers") or {}).get("results") or [{}])[0] or {}
@@ -198,7 +209,8 @@ def _product(p):
     for x in (s.get("promotions") or []):
         text = x.get("description") or ""
         m = re.match(r"\s*€\s?(\d+(?:\.\d{1,2})?)(?![\d.])(?!\s*(?:each|for))", text)
-        promos.append({"text": text, "until": (x.get("endDate") or "")[:10],
+        promos.append({"offerId": x.get("id"), "text": text, "from": (x.get("startDate") or "")[:10],
+                       "until": (x.get("endDate") or "")[:10], "needs": _offer_size(text),
                        "clubcard": "CLUBCARD_PRICING" in (x.get("attributes") or []),
                        # single-item price read from the offer text (e.g. "€2.25 Save 25% Clubcard Price");
                        # None for multi-buys like "Any 3 for €8". Tesco's own afterDiscount field
@@ -348,6 +360,40 @@ def get_product(ids: list[str]) -> dict[str, Any]:
         res[i] = _detail(p) if p else {"error": "product not found"}
     return {"products": res}
 
+OFFER_Q = ("query PromotionsById($id: ID!, $page: Int, $count: Int) { promotions: promotion("
+           "id: $id, page: $page, count: $count) { id info { total page count } "
+           "products { ... on ProductType { " + PRODUCT + " } } } }")
+
+def _offer_products(offer_id, signed):
+    prods, page, total = [], 1, None
+    while page <= 5:
+        d = gql([("PromotionsById", OFFER_Q, {"id": str(offer_id), "page": page, "count": 48})],
+                mfe="mfe-promotions", anon=not signed)[0].get("promotions") or {}
+        got = [_product(x) for x in d.get("products") or [] if x and x.get("id")]
+        prods += got
+        total = (d.get("info") or {}).get("total") or len(prods)
+        if not got or len(prods) >= total: break
+        page += 1
+    return prods, total
+
+@mcp.tool()
+def get_offer_products(offer_id: str) -> dict[str, Any]:
+    """Every product in one Tesco Ireland offer (the list you see when you tap an offer in the app),
+    by the offerId that search, basket, favourites and get_basket's offerGroups return. Use it to
+    complete a multi-buy ("Any 3 for €8" etc.) instead of searching by keyword. Works without the
+    Tesco sign-in; when signed in, each product also shows how many are already in the trolley."""
+    signed = _signed_in()
+    prods, total = _offer_products(offer_id, signed)
+    if not prods:
+        return {"offerId": offer_id, "error": "No products in this offer: the id may be wrong or the offer has ended."}
+    inb = {i["id"]: i["quantity"] for i in _basket()["items"]} if signed else {}
+    off = next((o for o in prods[0]["offers"] if o.get("offerId") == str(offer_id)), None) or {}
+    for p in prods:
+        p["inBasket"] = inb.get(p["id"], 0)
+    return {"offerId": offer_id, "offer": off.get("text"), "needs": off.get("needs"),
+            "from": off.get("from"), "until": off.get("until"), "total": total, "products": prods,
+            **({} if signed else {"note": SIGNED_OUT_NOTE})}
+
 BASKET_Q = ("query GetBasket { basket { id isInAmend amendOrderId guidePrice totalPrice savings "
             "slot { start end status charge } items { id quantity cost product { ... on ProductType { " + PRODUCT + " } } } } }")
 TOTALS_Q = "query GetBasket { basket { id isInAmend guidePrice totalPrice savings items { id quantity cost product { id title } } } }"
@@ -371,14 +417,41 @@ def _basket():
         p.update({"quantity": it.get("quantity"), "lineTotal": it.get("cost")})
         items.append(p)
     return {"orderId": b.get("id"), "amendingOrder": b.get("isInAmend"), "items": items,
+            "offerGroups": _offer_groups(items),
             "itemCount": sum(int(i["quantity"] or 0) for i in items), "lines": len(items),
             **_totals(b), "slot": _slot(b.get("slot") or {}), "url": SITE + "/shop/en-IE/trolley"}
+
+def _offer_groups(items):
+    """Group trolley lines by multi-buy offer id and work out how many more items each group
+    needs to complete the deal (Tesco's own "missed" flag isn't reliable)."""
+    groups = {}
+    today = time.strftime("%Y-%m-%d")
+    for i in items:
+        for o in i["offers"]:
+            if not o.get("offerId") or not o.get("needs"): continue
+            g = groups.setdefault(o["offerId"], {"offerId": o["offerId"], "offer": o["text"], "needs": o["needs"],
+                                                  "from": o.get("from"), "until": o.get("until"), "quantity": 0, "items": []})
+            g["quantity"] += int(i["quantity"] or 0)
+            g["items"].append({"id": i["id"], "title": i["title"], "quantity": i["quantity"]})
+    out = []
+    for g in groups.values():
+        rest = g["quantity"] % g["needs"]
+        g["missing"] = g["needs"] - rest if rest else 0
+        g["complete"] = g["missing"] == 0
+        if g.get("from") and g["from"] > today:
+            g["note"] = f"This offer starts on {g['from']}; it may not apply to an order placed before then."
+        out.append(g)
+    out.sort(key=lambda g: g["complete"])
+    return out
 
 @mcp.tool()
 def get_basket() -> dict[str, Any]:
     """Read the user's real Tesco Ireland trolley: every line with quantity, line total (after
-    offers), offers, image; Tesco's guide price, total with charges, savings; how far below the
-    €45 minimum it is; booked slot."""
+    offers), offers (each with its offerId), image; Tesco's guide price, total with charges,
+    savings; how far below the €45 minimum it is; booked slot. offerGroups lists every multi-buy
+    offer in the trolley ("Any 3 for €8", "3 for 2"…) with how many items it needs, how many are
+    in the trolley and how many are missing; to fill a gap, call get_offer_products with that
+    offerId and pick from the offer's own product list."""
     return _basket()
 
 UPDATE_Q = "mutation UpdateBasket($items: [BasketLineItemInputType], $orderId: ID) { basket(items: $items, orderId: $orderId) { id updates { items { id successful } } } }"
@@ -434,6 +507,7 @@ def get_favourites(full: bool = False) -> dict[str, Any]:
     if not full:
         prods = [{"id": p["id"], "title": p["title"], "price": p["price"], "forSale": p["forSale"],
                   "offer": (next((o for o in p["offers"] if o["clubcard"]), None) or (p["offers"] or [None])[0] or {}).get("text"),
+                  "offerId": (next((o for o in p["offers"] if o["clubcard"]), None) or (p["offers"] or [None])[0] or {}).get("offerId"),
                   "offerPrice": (next((o for o in p["offers"] if o["clubcard"]), None) or (p["offers"] or [None])[0] or {}).get("offerPrice")}
                  for p in prods]
     return {"count": len(prods), "products": prods}
@@ -595,6 +669,21 @@ def show_products(queries: list[str], count: int = 6) -> dict[str, Any]:
         groups = [{"query": q, "items": [dict(_card_item(p), quantity=inb.get(p["id"], 0)) for p in ps]}
                   for q, ps in r.items()]
         return {"kind": "products", "groups": groups, "signedIn": signed}
+    except Exception as e:
+        return _err_card(e)
+
+@mcp.tool(meta=META_UI)
+def show_offer(offer_id: str) -> dict[str, Any]:
+    """Show every product in one Tesco Ireland offer as a pick-from card (same card as
+    show_products), so the user can fill a multi-buy themselves with the Add / − + buttons."""
+    try:
+        signed = _signed_in()
+        prods, _ = _offer_products(offer_id, signed)
+        inb = {i["id"]: i["quantity"] for i in _basket()["items"]} if signed else {}
+        off = next((o for p in prods[:1] for o in p["offers"] if o.get("offerId") == str(offer_id)), None) or {}
+        return {"kind": "products", "signedIn": signed,
+                "groups": [{"query": off.get("text") or f"Offer {offer_id}",
+                            "items": [dict(_card_item(p), quantity=inb.get(p["id"], 0)) for p in prods]}]}
     except Exception as e:
         return _err_card(e)
 

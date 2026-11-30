@@ -11,12 +11,13 @@ An MCP server for **Tesco Ireland (tesco.ie)**. It works with any MCP client and
 | `tesco_status` | Checks whether the sign-in works and until when |
 | `search_products` | Searches tesco.ie, several queries in one request; returns prices, unit prices and Clubcard offers |
 | `get_product` | Full label details for one or more products: cooking and heating instructions, storage and freezing, ingredients (allergens in bold), nutrition, pack size, origin, warnings |
-| `get_basket` | Reads your real trolley: lines, Tesco's guide price, savings, how far you are from the €45 minimum, booked slot |
+| `get_basket` | Reads your real trolley: lines, Tesco's guide price, savings, how far you are from the €45 minimum, booked slot, and each multi-buy offer in it with how many more items it needs |
+| `get_offer_products` | Every product in one offer (the list you see when you tap an offer in the app), by the offer id the other tools return |
 | `update_basket` | Sets quantities (0 removes) and returns only the changed lines and new totals; refuses while an order is being amended |
 | `get_favourites` | All of your favourites, every page; compact by default |
 | `get_orders` / `get_order_items` | Past and upcoming orders with their real order numbers, and what was in each |
 | `get_delivery_slots` / `book_delivery_slot` | Available home-delivery slots in Dublin time; reserves or releases a slot |
-| `show_basket` / `show_products` | The interactive trolley and product-picker cards |
+| `show_basket` / `show_products` / `show_offer` | The interactive trolley card, and product-picker cards for search results or one offer |
 
 It never places or pays for an order. Checkout always stays with you on tesco.ie.
 
