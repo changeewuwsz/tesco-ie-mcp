@@ -3,7 +3,7 @@
 # dependencies = ["playwright>=1.48"]
 # ///
 """Sign in to tesco.ie once in a separate Chrome profile (not the everyday Chrome) and save the
-session cookies for the Tesco MCP, which then renews tokens by itself (~30 days)."""
+session cookies for the Tesco MCP, which then renews tokens by itself."""
 import json, os, time, pathlib
 from playwright.sync_api import sync_playwright
 
@@ -11,7 +11,7 @@ CONF = pathlib.Path(os.environ.get("USERPROFILE", str(pathlib.Path.home()))) / "
 PROFILE = CONF / "browser-profile"
 OUT = CONF / "session.json"
 LOG = pathlib.Path(__file__).with_name("login-log.txt")
-KEEP = ("OAuth.", "UUID", "bm_", "_abck", "_pxhd", "ak_bmsc", "akavpau")
+KEEP = ("OAuth.", "UUID", "atrc", "deviceId")  # sign-in cookies only; Akamai anti-bot cookies go stale in ~2 h and then get renewals blocked
 
 def log(m):
     print(m, flush=True)

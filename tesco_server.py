@@ -11,7 +11,7 @@
 """Tesco Ireland MCP: search tesco.ie, read and change the real trolley, favourites, past orders
 and delivery slots, with interactive basket and product cards.
 
-Sign in once with `uv run login.py`; the server then renews its token by itself for about 30 days.
+Sign in once with `uv run login.py`; the server then renews its token by itself until Tesco ends the sign-in.
 
     uv run tesco_server.py            # remote connector (Streamable HTTP on 127.0.0.1:8789/mcp)
     uv run tesco_server.py --stdio    # local MCP over stdio, for any MCP client
@@ -83,18 +83,24 @@ SESSION_FILE = CONF / "session.json"
 REFRESH_URL = (SITE + "/account/auth/en-IE/refresh-token?soft-refresh=false&from="
                + quote(SITE + "/shop/en-IE/landing/groceries", safe=""))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
-LOGIN_HELP = ("Not signed in to Tesco, or the saved sign-in (about 30 days) has run out, so the server "
+LOGIN_HELP = ("Not signed in to Tesco, or the saved sign-in has run out, so the server "
               "can't renew its token. The user has to sign in once more themselves, on the computer running "
               "this server: run `uv run login.py` in the project folder, sign in to tesco.ie in the window "
               "that opens (tick 'Keep me signed in'), and the window closes by itself. Claude can't do this "
               "step (it needs the password).")
 _refresh_lock = threading.Lock()
+# Akamai's anti-bot cookies are made by a real browser and go stale about 2 hours after the login
+# window opened; replaying stale ones gets the renewal blocked with HTTP 403, while sending none
+# is fine. So they are never sent and never saved.
+BOT_COOKIES = ("bm_", "_abck", "ak_bmsc", "akavpau", "_pxhd")
 
 def _http_refresh():
     """Rotate the access token with the saved session cookies. Returns the new auth dict or raises."""
     data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
     s = requests.Session()
     for c in data.get("cookies", []):
+        if c["name"].startswith(BOT_COOKIES):
+            continue
         s.cookies.set(c["name"], c["value"], domain=c.get("domain") or "www.tesco.ie", path=c.get("path") or "/")
     r = s.get(REFRESH_URL, headers={"User-Agent": UA, "Accept": "text/html", "Accept-Language": "en-IE"},
               allow_redirects=False, timeout=25)
@@ -112,7 +118,7 @@ def _http_refresh():
     if not tok or _exp(tok) < time.time() + 120 or "/account/login" in loc:
         raise AuthNeeded(LOGIN_HELP)
     keep = [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path} for c in s.cookies
-            if "tesco.ie" in (c.domain or "")]
+            if "tesco.ie" in (c.domain or "") and not c.name.startswith(BOT_COOKIES)]
     SESSION_FILE.write_text(json.dumps({"cookies": keep, "loggedInAt": data.get("loggedInAt"),
                                         "refreshedAt": int(time.time())}), encoding="utf-8")
     a = {"token": tok, "uuid": requests.utils.unquote(uuid or _load_auth().get("uuid", "")),
@@ -243,7 +249,7 @@ def tesco_status() -> dict[str, Any]:
     li = sess.get("loggedInAt")
     return {"ok": True, "tokenExpires": time.strftime("%H:%M", time.localtime(_exp(a["token"]))),
             "autoRenew": bool(sess), "loggedInOn": time.strftime("%Y-%m-%d", time.localtime(li)) if li else None,
-            "note": "The server renews its token by itself. The saved sign-in lasts about 30 days; after that "
+            "note": "The server renews its token by itself. When Tesco ends the saved sign-in, "
                     "the user runs `uv run login.py` again."}
 
 SEARCH_Q = "query Search($query: String!, $page: Int = 1, $count: Int) { search(query: $query, page: $page, count: $count) { results { node { ... on ProductType { " + PRODUCT + " } } } } }"

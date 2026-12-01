@@ -35,7 +35,7 @@ uv run login.py
 
 A separate Chrome window opens on the tesco.ie sign-in page. It uses its own profile, not your everyday Chrome. Sign in, tick **Keep me signed in**, and the window closes by itself.
 
-The session is saved in `~/.config/tesco-mcp/` (`%USERPROFILE%\.config\tesco-mcp\` on Windows), outside the project folder. After that the server renews its own access token over plain HTTP, with no browser. A sign-in lasts about 30 days. When it runs out, `tesco_status` tells you, and you run `login.py` again.
+The session is saved in `~/.config/tesco-mcp/` (`%USERPROFILE%\.config\tesco-mcp\` on Windows), outside the project folder. After that the server renews its own access token over plain HTTP, with no browser. How long a sign-in lasts is up to Tesco (a similar project reports about 30 days; not measured here yet). When it runs out, `tesco_status` tells you, and you run `login.py` again.
 
 ## 2. Connect it to your MCP client
 
