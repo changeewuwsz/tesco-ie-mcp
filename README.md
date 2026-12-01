@@ -9,6 +9,7 @@ An MCP server for **Tesco Ireland (tesco.ie)**. It works with any MCP client and
 | Tool | What it does |
 | --- | --- |
 | `tesco_status` | Checks whether the sign-in works and until when |
+| `tesco_troubleshoot` | Explains an error code another tool returned: what happened, what the assistant may do, what you can do |
 | `search_products` | Searches tesco.ie, several queries in one request; returns prices, unit prices and Clubcard offers |
 | `get_product` | Full label details for one or more products: cooking and heating instructions, storage and freezing, ingredients (allergens in bold), nutrition, pack size, origin, warnings |
 | `get_basket` | Reads your real trolley: lines, Tesco's guide price, savings, how far you are from the €45 minimum, booked slot, and each multi-buy offer in it with how many more items it needs |
@@ -35,7 +36,7 @@ uv run login.py
 
 A separate Chrome window opens on the tesco.ie sign-in page. It uses its own profile, not your everyday Chrome. Sign in, tick **Keep me signed in**, and the window closes by itself.
 
-The session is saved in `~/.config/tesco-mcp/` (`%USERPROFILE%\.config\tesco-mcp\` on Windows), outside the project folder. After that the server renews its own access token over plain HTTP, with no browser. How long a sign-in lasts is up to Tesco (a similar project reports about 30 days; not measured here yet). When it runs out, `tesco_status` tells you, and you run `login.py` again.
+The session is saved in `~/.config/tesco-mcp/` (`%USERPROFILE%\.config\tesco-mcp\` on Windows), outside the project folder. After that the server renews its own access token over plain HTTP, with no browser. How long a sign-in lasts is up to Tesco (a similar project reports about 30 days; not measured here yet). When it runs out, the tools return `SIGN_IN_EXPIRED`, and you run `login.py` again.
 
 ## 2. Connect it to your MCP client
 

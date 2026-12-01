@@ -15,8 +15,13 @@ Sign in once with `uv run login.py`; the server then renews its token by itself 
 
     uv run tesco_server.py            # remote connector (Streamable HTTP on 127.0.0.1:8789/mcp)
     uv run tesco_server.py --stdio    # local MCP over stdio, for any MCP client
+
+What the tools tell the model: a normal result carries no "in case of trouble" text, because a
+model repeats such lines to the user every time. A failure carries only an error code. What a code
+means, what the model may do and what the user can do is in tesco_troubleshoot, which is meant to
+be read only after a failure. How to repair the server itself is never in there.
 """
-import os, re, sys, json, time, base64, pathlib, threading, requests
+import os, re, sys, json, time, base64, pathlib, threading, functools, traceback, requests
 from urllib.parse import quote
 import uvicorn
 from typing import Any
@@ -75,19 +80,37 @@ def _exp(tok):
     except Exception:
         return 0
 
-class AuthNeeded(Exception):
-    pass
+class TescoError(Exception):
+    """A failure the model sees as a bare code (plus Tesco's own reason for TESCO_REJECTED)."""
+    def __init__(self, code, detail=""):
+        self.code, self.detail = code, detail
+        super().__init__(code + (f": {detail}" if detail else "") + " (look the code up with tesco_troubleshoot)")
+
+class AuthNeeded(TescoError):
+    def __init__(self):
+        super().__init__("SIGN_IN_EXPIRED")
+
+def _coded(fn):
+    """Tool wrapper: whatever goes wrong reaches the model as one of the handbook's codes."""
+    @functools.wraps(fn)
+    def w(*a, **k):
+        try:
+            return fn(*a, **k)
+        except TescoError:
+            raise
+        except requests.RequestException as e:
+            log(f"{fn.__name__}: unreachable: {str(e)[:200]}")
+            raise TescoError("TESCO_UNREACHABLE") from None
+        except Exception:
+            log(f"{fn.__name__}: fault: " + traceback.format_exc()[-600:])
+            raise TescoError("TOOL_FAULT") from None
+    return w
 
 # ─── self-renewal: session cookies from login.py + Tesco's refresh-token URL (no browser) ──
 SESSION_FILE = CONF / "session.json"
 REFRESH_URL = (SITE + "/account/auth/en-IE/refresh-token?soft-refresh=false&from="
                + quote(SITE + "/shop/en-IE/landing/groceries", safe=""))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
-LOGIN_HELP = ("Not signed in to Tesco, or the saved sign-in has run out, so the server "
-              "can't renew its token. The user has to sign in once more themselves, on the computer running "
-              "this server: run `uv run login.py` in the project folder, sign in to tesco.ie in the window "
-              "that opens (tick 'Keep me signed in'), and the window closes by itself. Claude can't do this "
-              "step (it needs the password).")
 _refresh_lock = threading.Lock()
 # Akamai's anti-bot cookies are made by a real browser and go stale about 2 hours after the login
 # window opened; replaying stale ones gets the renewal blocked with HTTP 403, while sending none
@@ -114,9 +137,9 @@ def _http_refresh():
     log(f"http refresh -> HTTP {r.status_code} -> {loc[:60]} new token until "
         + (time.strftime("%H:%M", time.localtime(_exp(tok))) if tok else "none"))
     if r.status_code in (403, 429):
-        raise RuntimeError(f"Tesco blocked the automatic token renewal (HTTP {r.status_code}).")
+        raise TescoError("TOOL_FAULT")
     if not tok or _exp(tok) < time.time() + 120 or "/account/login" in loc:
-        raise AuthNeeded(LOGIN_HELP)
+        raise AuthNeeded()
     keep = [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path} for c in s.cookies
             if "tesco.ie" in (c.domain or "") and not c.name.startswith(BOT_COOKIES)]
     SESSION_FILE.write_text(json.dumps({"cookies": keep, "loggedInAt": data.get("loggedInAt"),
@@ -131,7 +154,7 @@ def _auth(margin=300, force=False):
     if not force and a.get("token") and _exp(a["token"]) > time.time() + margin:
         return a
     if not SESSION_FILE.exists():
-        raise AuthNeeded(LOGIN_HELP)
+        raise AuthNeeded()
     with _refresh_lock:
         a = _load_auth()
         if not force and a.get("token") and _exp(a["token"]) > time.time() + margin:
@@ -162,14 +185,12 @@ def gql(ops, mfe="mfe-trolley", _retry=True, anon=False):
     r = requests.post(XAPI, headers=h, json=body, timeout=30)
     log(f"xapi {','.join(o[0] for o in ops)} -> HTTP {r.status_code}")
     if r.status_code in (401, 403):
-        if "<html" in r.text[:500].lower():
-            raise RuntimeError(f"Tesco blocked the request (HTTP {r.status_code}, looks like a bot-protection page).")
-        if anon:
-            raise RuntimeError(f"Tesco refused the request (HTTP {r.status_code}).")
+        if anon or "<html" in r.text[:500].lower():   # blocked, not a sign-in matter
+            raise TescoError("TOOL_FAULT")
         if _retry:   # token rejected early: renew once and try again
             _auth(force=True)
             return gql(ops, mfe, _retry=False)
-        raise AuthNeeded(LOGIN_HELP)
+        raise TescoError("TOOL_FAULT")   # a freshly renewed token was rejected too
     r.raise_for_status()
     out = []
     for item in r.json():
@@ -180,9 +201,9 @@ def gql(ops, mfe="mfe-trolley", _retry=True, anon=False):
                 if _retry:
                     _auth(force=True)
                     return gql(ops, mfe, _retry=False)
-                raise AuthNeeded(LOGIN_HELP)
+                raise TescoError("TOOL_FAULT")
             if not item.get("data"):
-                raise RuntimeError("Tesco returned an error: " + msgs)
+                raise TescoError("TESCO_REJECTED", msgs[:200])
         out.append(item.get("data") or {})
     return out
 
@@ -232,15 +253,17 @@ def _product(p):
 # ─── tools ───────────────────────────────────────────────────────────────────
 
 @mcp.tool()
+@_coded
 def tesco_status() -> dict[str, Any]:
-    """Check whether the Tesco Ireland sign-in is usable and until when. If it isn't, tell the user
-    what the help text says (they have to sign in once themselves)."""
+    """Whether the Tesco Ireland sign-in is working right now. Only for when the user asks about
+    the connection: the other tools check the sign-in themselves, so never call this first."""
     try:
         a = _auth()
-    except AuthNeeded as e:
-        return {"ok": False, "help": str(e)}
+    except TescoError as e:
+        return {"ok": False, "error": e.code}
     except Exception as e:
-        return {"ok": False, "error": str(e)[:300]}
+        log(f"tesco_status: {str(e)[:200]}")
+        return {"ok": False, "error": "TESCO_UNREACHABLE" if isinstance(e, requests.RequestException) else "TOOL_FAULT"}
     sess = {}
     try:
         sess = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
@@ -248,9 +271,38 @@ def tesco_status() -> dict[str, Any]:
         pass
     li = sess.get("loggedInAt")
     return {"ok": True, "tokenExpires": time.strftime("%H:%M", time.localtime(_exp(a["token"]))),
-            "autoRenew": bool(sess), "loggedInOn": time.strftime("%Y-%m-%d", time.localtime(li)) if li else None,
-            "note": "The server renews its token by itself. When Tesco ends the saved sign-in, "
-                    "the user runs `uv run login.py` again."}
+            "autoRenew": bool(sess), "loggedInOn": time.strftime("%Y-%m-%d", time.localtime(li)) if li else None}
+
+# ─── troubleshooting handbook: read only after a failure, one entry per code ────────────────
+# Each entry: what happened, what the model may do, what the user can do. Never how to repair
+# the server. A known fault may get a rough "known" line saying what is going on, nothing more.
+HANDBOOK = {
+    "SIGN_IN_EXPIRED": {
+        "what": "The user's Tesco sign-in has run out. The trolley, favourites, past orders and delivery slots don't work; search and product details still do.",
+        "model": "Nothing. Don't try to get around it with a browser or any other way.",
+        "user": "On the computer running this server, run `uv run login.py` in the project folder and sign in to tesco.ie in the window that opens; it closes by itself. Then try again."},
+    "TESCO_UNREACHABLE": {
+        "what": "Tesco couldn't be reached this time, or had a temporary error on its side. Usually passes.",
+        "model": "Try once more after a moment. If it still fails, tell the user Tesco can't be reached right now.",
+        "user": "Nothing."},
+    "TESCO_REJECTED": {
+        "what": "Tesco didn't accept the request; its reason follows the code. Nothing to do with the sign-in, usually the request itself: an unknown product id, a product no longer sold, a slot that is full.",
+        "model": "Adjust the request to that reason and try again, or tell the user the reason.",
+        "user": "Nothing."},
+    "TOOL_FAULT": {
+        "what": "The Tesco tool itself has a fault. It is not a sign-in problem, and signing in again won't help.",
+        "model": "Try once more after a few minutes. If it still fails, only tell the user the Tesco tool isn't working right now. Don't investigate, don't try to repair it, don't ask the user to sign in again.",
+        "user": "Nothing."},
+}
+
+@mcp.tool()
+@_coded
+def tesco_troubleshoot(code: str) -> dict[str, Any]:
+    """Only after another Tesco tool has returned an error code: pass that code to learn what it
+    means and what can be done. Never call it while the tools are working."""
+    m = re.match(r"[A-Z_]+", str(code).strip().upper())   # tolerate the whole error line
+    c = m.group(0) if m else ""
+    return HANDBOOK.get(c) or {"error": "unknown code", "codes": list(HANDBOOK)}
 
 SEARCH_Q = "query Search($query: String!, $page: Int = 1, $count: Int) { search(query: $query, page: $page, count: $count) { results { node { ... on ProductType { " + PRODUCT + " } } } } }"
 
@@ -274,9 +326,9 @@ def _signed_in():
         _auth_down_until[0] = time.time() + 300
         return False
 
-SIGNED_OUT_NOTE = "Not signed in to Tesco: search works, but favourites aren't marked and the trolley can't be changed. The user can sign in again with `uv run login.py`."
 
 @mcp.tool()
+@_coded
 def search_products(queries: list[str], count: int = 8) -> dict[str, Any]:
     """Search Tesco Ireland (tesco.ie) products. Pass several queries at once (e.g. ["milk",
     "bread"]) — they go in one request. Returns id, title, price, unit price, Clubcard
@@ -289,7 +341,7 @@ def search_products(queries: list[str], count: int = 8) -> dict[str, Any]:
     for q, d in zip(queries, data):
         nodes = (((d.get("search") or {}).get("results")) or [])
         res[q] = [_product(n["node"]) for n in nodes if n.get("node") and n["node"].get("id")]
-    return {"results": res, **({} if signed else {"note": SIGNED_OUT_NOTE})}
+    return {"results": res, **({} if signed else {"signedIn": False})}
 
 DETAIL_Q = ("query GetProduct($tpnc: String) { product(tpnc: $tpnc) { id title brandName defaultImageUrl "
             "details { features productMarketing packSize { value units } netContents numberOfUses "
@@ -351,6 +403,7 @@ def _detail(p):
     return {k: v for k, v in out.items() if v}
 
 @mcp.tool()
+@_coded
 def get_product(ids: list[str]) -> dict[str, Any]:
     """Full details of one or more Tesco Ireland products by id (from search, basket,
     favourites or orders): cooking / heating instructions (oven, microwave, chilled, frozen),
@@ -383,6 +436,7 @@ def _offer_products(offer_id, signed):
     return prods, total
 
 @mcp.tool()
+@_coded
 def get_offer_products(offer_id: str) -> dict[str, Any]:
     """Every product in one Tesco Ireland offer (the list you see when you tap an offer in the app),
     by the offerId that search, basket, favourites and get_basket's offerGroups return. Use it to
@@ -400,7 +454,7 @@ def get_offer_products(offer_id: str) -> dict[str, Any]:
         p["offers"] = [o for o in p["offers"] if o.get("offerId") != str(offer_id)]
     return {"offerId": offer_id, "offer": off.get("text"), "needs": off.get("needs"),
             "from": off.get("from"), "until": off.get("until"), "total": total, "products": prods,
-            **({} if signed else {"note": SIGNED_OUT_NOTE})}
+            **({} if signed else {"signedIn": False})}
 
 BASKET_Q = ("query GetBasket { basket { id isInAmend amendOrderId guidePrice totalPrice savings "
             "slot { start end status charge } items { id quantity cost product { ... on ProductType { " + PRODUCT + " } } } } }")
@@ -453,6 +507,7 @@ def _offer_groups(items):
     return out
 
 @mcp.tool()
+@_coded
 def get_basket() -> dict[str, Any]:
     """Read the user's real Tesco Ireland trolley: every line with quantity, line total (after
     offers), offers (each with its offerId), image; Tesco's guide price, total with charges,
@@ -465,6 +520,7 @@ def get_basket() -> dict[str, Any]:
 UPDATE_Q = "mutation UpdateBasket($items: [BasketLineItemInputType], $orderId: ID) { basket(items: $items, orderId: $orderId) { id updates { items { id successful } } } }"
 
 @mcp.tool()
+@_coded
 def update_basket(items: list[dict]) -> dict[str, Any]:
     """Set quantities in the user's real Tesco Ireland trolley. items: [{"id": "<product id>",
     "quantity": n}] — the new total quantity for that product, 0 removes it. Several at once.
@@ -507,6 +563,7 @@ def _all_favourites():
     return out
 
 @mcp.tool()
+@_coded
 def get_favourites(full: bool = False) -> dict[str, Any]:
     """All of the user's Tesco favourites (every page) — the 'old favourites' to mix with new
     things when building a basket. Compact by default (id, title, price, Clubcard/offer text,
@@ -527,6 +584,7 @@ def _orders():
     return gql([("GetAllOrders", ORDERS_Q, {})], mfe="mfe-orders")[0].get("orders") or []
 
 @mcp.tool()
+@_coded
 def get_orders() -> dict[str, Any]:
     """The user's Tesco Ireland orders (past and upcoming): the real order number (as in Tesco's
     emails, e.g. 1234-5678-901), status, delivery slot, item count, guide price and total paid
@@ -540,6 +598,7 @@ def get_orders() -> dict[str, Any]:
     return {"orders": out}
 
 @mcp.tool()
+@_coded
 def get_order_items(order_nos: list[str]) -> dict[str, Any]:
     """What was in one or more Tesco orders: per line the product id, title, brand, quantity and
     line cost. order_nos are the real order numbers from get_orders (e.g. "1234-5678-901")."""
@@ -572,6 +631,7 @@ def _local(iso):
 _slot_ids: dict[str, str] = {}
 
 @mcp.tool()
+@_coded
 def get_delivery_slots(start: str = "", days: int = 7) -> dict[str, Any]:
     """Available Tesco Ireland home-delivery slots, grouped by day (Dublin time), each with its
     charge and its start ("YYYY-MM-DD HH:MM", Dublin time) to pass to book_delivery_slot. start = YYYY-MM-DD (default today),
@@ -592,11 +652,10 @@ def get_delivery_slots(start: str = "", days: int = 7) -> dict[str, Any]:
         short = f"{a:%Y-%m-%d %H:%M}"
         _slot_ids[short] = sl["id"]
         by_day.setdefault(key, []).append({"time": f"{a:%H:%M}–{z:%H:%M}", "charge": sl.get("charge"), "slot": short})
-    return {"days": by_day, "current": _slot((b.get("basket") or {}).get("slot") or {}),
-            "note": "Booking changes the user's Tesco account: only call book_delivery_slot after the user "
-                    "has said which slot to book."}
+    return {"days": by_day, "current": _slot((b.get("basket") or {}).get("slot") or {})}
 
 @mcp.tool()
+@_coded
 def book_delivery_slot(slot: str, action: str = "BOOK") -> dict[str, Any]:
     """Reserve (BOOK) or release (UNBOOK) a Tesco Ireland delivery slot for the trolley. slot is
     the start shown by get_delivery_slots, "YYYY-MM-DD HH:MM" (Dublin time). Only call this after
@@ -648,18 +707,24 @@ def _basket_card(b):
             "shortfall": b["minimumBasketShortfall"], "slot": b["slot"], "amending": b["amendingOrder"],
             "url": b["url"]}
 
+# "message" is what the card shows the user; the model gets the same code as from any other tool.
+CARD_MSG = {"SIGN_IN_EXPIRED": "Tesco sign-in has expired. Run `uv run login.py` on the computer running the server to sign in again.",
+            "TESCO_UNREACHABLE": "Can't reach Tesco right now.", "TOOL_FAULT": "The Tesco tool has a problem right now."}
+
 def _err_card(e):
-    if isinstance(e, AuthNeeded):
-        return {"kind": "error", "message": "Tesco sign-in has expired. Run `uv run login.py` on the computer "
-                                            "running the server to sign in again."}
-    return {"kind": "error", "message": str(e)[:300]}
+    if isinstance(e, TescoError):
+        code = e.code
+    else:
+        code = "TESCO_UNREACHABLE" if isinstance(e, requests.RequestException) else "TOOL_FAULT"
+        log(f"card: {code}: {str(e)[:200]}")
+    return {"kind": "error", "code": code,
+            "message": CARD_MSG.get(code) or ("Tesco didn't accept this: " + getattr(e, "detail", ""))}
 
 @mcp.tool(meta=META_UI)
 def show_basket() -> dict[str, Any]:
     """Show the user's real Tesco Ireland trolley as an interactive card: photos, offers, quantity
     − / + buttons and remove (with undo) that change the real trolley, total and distance to the
-    €45 minimum. Use this whenever you hand a basket to the user to review. If it reports the
-    sign-in has expired, tell the user (see tesco_status)."""
+    €45 minimum. Use this whenever you hand a basket to the user to review."""
     try:
         return _basket_card(_basket())
     except Exception as e:
